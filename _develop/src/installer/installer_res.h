@@ -1,0 +1,14 @@
+#pragma once
+
+#define IDI_INSTALLER_ICON 101
+#define IDR_APP_PAYLOAD    201
+
+// Installer control IDs
+#define IDC_INST_EDIT_DIR     4001
+#define IDC_INST_BTN_BROWSE   4002
+#define IDC_INST_CHK_DESKTOP  4003
+#define IDC_INST_CHK_START    4004
+#define IDC_INST_CHK_LAUNCH   4005
+#define IDC_INST_BTN_INSTALL  4006
+#define IDC_INST_BTN_CANCEL   4007
+#define IDC_INST_STATUS       4008
