@@ -27,16 +27,21 @@ struct ExportResult {
     bool copiedClipboard = false;
 };
 
-std::unique_ptr<Gdiplus::Bitmap> BuildFinalBitmap(
-    const CapturedScreen& screen,
-    const RECT& localSel,
-    const std::vector<BrushStroke>& strokes);
-
-ExportResult ExportScreenshot(
+// Immediately copies to clipboard on UI thread (if enabled), and dispatches PNG/JPG disk
+// encoding asynchronously to a worker thread so the UI/hotkey stays 100% responsive (B9).
+// When async disk save finishes, posts notifyMsg to notifyHwnd with lParam = new ExportResult*
+// (receiver must delete it). Returns true if an async save was scheduled.
+bool ExportScreenshotAsync(
     const CapturedScreen& screen,
     const RECT& localSel,
     const std::vector<BrushStroke>& strokes,
     const AppConfig& cfg,
-    HWND ownerHwnd);
+    HWND ownerHwnd,
+    HWND notifyHwnd,
+    UINT notifyMsg,
+    ExportResult& outImmediate);
+
+// Wait briefly on app shutdown so any in-flight background PNG/JPG write finishes cleanly.
+void WaitForPendingSaves(DWORD timeoutMs = 4000);
 
 } // namespace dc

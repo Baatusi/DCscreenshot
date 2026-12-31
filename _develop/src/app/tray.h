@@ -18,7 +18,8 @@ public:
     void Destroy();
     void UpdateTooltip(const std::wstring& tooltip);
     void ShowBalloon(const std::wstring& title, const std::wstring& body, DWORD flags = NIIF_INFO);
-    void ShowContextMenu(const std::wstring& hotkeyText, bool autostartEnabled);
+    void ShowContextMenu(const std::wstring& hotkeyText, const std::wstring& recordHotkeyText,
+                         bool autostartEnabled, bool isRecording);
     void ReaddIfNeeded();
 
     UINT TaskbarCreatedMsg() const { return taskbarCreatedMsg_; }

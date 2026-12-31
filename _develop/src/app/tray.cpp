@@ -75,14 +75,17 @@ void TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body, 
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayIcon::ShowContextMenu(const std::wstring& hotkeyText, bool autostartEnabled) {
+void TrayIcon::ShowContextMenu(const std::wstring& hotkeyText, const std::wstring& recordHotkeyText,
+                               bool autostartEnabled, bool isRecording) {
     if (!hwnd_) return;
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
     std::wstring capLabel = L"立即截图 (" + hotkeyText + L")";
+    std::wstring recLabel = (isRecording ? L"■ 停止录屏 (" : L"● 开始录屏 (") + recordHotkeyText + L")";
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_CAPTURE, capLabel.c_str());
-    AppendMenuW(hMenu, MF_STRING, IDM_TRAY_OPEN_DIR, L"打开截图文件夹");
+    AppendMenuW(hMenu, MF_STRING, IDM_TRAY_RECORD, recLabel.c_str());
+    AppendMenuW(hMenu, MF_STRING, IDM_TRAY_OPEN_DIR, L"打开保存文件夹");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_SETTINGS, L"设置...");
     AppendMenuW(hMenu, MF_STRING | (autostartEnabled ? MF_CHECKED : MF_UNCHECKED),

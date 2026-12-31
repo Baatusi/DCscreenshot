@@ -11,13 +11,14 @@ dist/
 *.exp
 *.log
 
-# Local runtime state & user screenshots
+# Local runtime state & user captures
 config.ini
 screenshot/
 *.png
 *.jpg
 *.jpeg
 *.bmp
+*.mp4
 
 # IDE & OS clutter
 .vs/

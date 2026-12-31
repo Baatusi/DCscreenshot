@@ -15,24 +15,37 @@ void UnregisterAppHotkeys(HWND hwnd) {
     UnregisterHotKey(hwnd, HOTKEY_ID_SECONDARY);
 }
 
-HotkeyStatus RegisterAppHotkeys(HWND hwnd, UINT modifiers, UINT vk) {
-    UnregisterAppHotkeys(hwnd);
+void UnregisterRecordHotkeys(HWND hwnd) {
+    if (!hwnd) return;
+    UnregisterHotKey(hwnd, HOTKEY_ID_RECORD_PRIMARY);
+    UnregisterHotKey(hwnd, HOTKEY_ID_RECORD_SECONDARY);
+}
+
+static HotkeyStatus RegisterPair(HWND hwnd, int idPrimary, int idSecondary, UINT modifiers, UINT vk) {
     HotkeyStatus st{};
     if (!hwnd || vk == 0) return st;
 
     UINT flags = (modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) | MOD_NOREPEAT;
-    st.primaryOk = (RegisterHotKey(hwnd, HOTKEY_ID_PRIMARY, flags, vk) != FALSE);
+    st.primaryOk = (RegisterHotKey(hwnd, idPrimary, flags, vk) != FALSE);
 
-    // If user bound '+' on either main keyboard (VK_OEM_PLUS) or numpad (VK_ADD),
-    // automatically bind the other '+' key too so both work effortlessly!
     if (vk == VK_OEM_PLUS) {
         st.secondaryRegistered = true;
-        st.secondaryOk = (RegisterHotKey(hwnd, HOTKEY_ID_SECONDARY, flags, VK_ADD) != FALSE);
+        st.secondaryOk = (RegisterHotKey(hwnd, idSecondary, flags, VK_ADD) != FALSE);
     } else if (vk == VK_ADD) {
         st.secondaryRegistered = true;
-        st.secondaryOk = (RegisterHotKey(hwnd, HOTKEY_ID_SECONDARY, flags, VK_OEM_PLUS) != FALSE);
+        st.secondaryOk = (RegisterHotKey(hwnd, idSecondary, flags, VK_OEM_PLUS) != FALSE);
     }
     return st;
+}
+
+HotkeyStatus RegisterAppHotkeys(HWND hwnd, UINT modifiers, UINT vk) {
+    UnregisterAppHotkeys(hwnd);
+    return RegisterPair(hwnd, HOTKEY_ID_PRIMARY, HOTKEY_ID_SECONDARY, modifiers, vk);
+}
+
+HotkeyStatus RegisterRecordHotkeys(HWND hwnd, UINT modifiers, UINT vk) {
+    UnregisterRecordHotkeys(hwnd);
+    return RegisterPair(hwnd, HOTKEY_ID_RECORD_PRIMARY, HOTKEY_ID_RECORD_SECONDARY, modifiers, vk);
 }
 
 std::wstring FormatVkName(UINT vk) {

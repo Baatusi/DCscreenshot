@@ -4,12 +4,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace dc {
@@ -20,8 +14,9 @@ struct UiaScanResult {
 };
 
 // Lightweight on-demand MTA worker for Windows UI Automation component discovery.
-// Created ONLY while the capture overlay is active and fully destroyed when capture ends
-// so background tray RAM and CPU remain strictly zero.
+// Uses pure Win32 synchronization (CreateThread + SRWLOCK + CONDITION_VARIABLE, S1),
+// short IUIAutomation2 transaction timeouts, and ref-counted safe detach on Stop() (B5)
+// so Esc / Confirm NEVER blocks on an unresponsive third-party application.
 class UiaScanner {
 public:
     UiaScanner() = default;
@@ -33,43 +28,16 @@ public:
     void Start(HWND notifyHwnd, UINT notifyMsg, int originX, int originY);
     void Stop();
 
-    // Non-blocking latest-wins request from UI thread on mouse move
     void RequestScanAt(int windowId, HWND targetHwnd, const RECT& winScreenRect, POINT screenPt, UINT dpi);
-
-    // Pop finished scan results on UI thread when notifyMsg arrives
     std::vector<UiaScanResult> TakeResults();
 
 private:
-    struct PendingRequest {
-        int windowId = -1;
-        HWND targetHwnd = nullptr;
-        RECT winScreenRect{};
-        POINT screenPt{};
-        UINT dpi = 96;
-        bool valid = false;
-    };
+    struct SharedState;
+    static void ReleaseState(SharedState* st);
+    static DWORD WINAPI WorkerThreadProc(LPVOID param);
 
-    void WorkerLoop();
-
-    HWND notifyHwnd_ = nullptr;
-    UINT notifyMsg_ = 0;
-    int originX_ = 0;
-    int originY_ = 0;
-
-    std::atomic<bool> stopFlag_{ false };
-    std::thread worker_;
-
-    std::mutex reqMutex_;
-    std::condition_variable reqCv_;
-    PendingRequest pending_{};
-
-    std::mutex resMutex_;
-    std::vector<UiaScanResult> results_;
-
-    // Deduplicate redundant queries for the same window/spot within a capture session
-    std::mutex cacheMutex_;
-    std::unordered_set<HWND> emptyUiaWindows_;
-    std::unordered_map<HWND, std::vector<POINT>> scannedSpots_;
+    SharedState* state_ = nullptr;
+    HANDLE hThread_ = nullptr;
 };
 
 } // namespace dc

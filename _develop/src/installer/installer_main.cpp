@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <compressapi.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -25,7 +26,7 @@ constexpr UINT kAppQuitMsg                  = WM_APP + 4;
 constexpr const wchar_t* kUninstallRegKey   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DCscreenshot";
 constexpr const wchar_t* kRunRegKey         = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t* kAppName           = L"DCscreenshot";
-constexpr const wchar_t* kAppVersion        = L"1.0.0";
+constexpr const wchar_t* kAppVersion        = L"1.1.0";
 
 constexpr COLORREF kBgColor     = RGB(248, 249, 251);
 constexpr COLORREF kHeaderBg    = RGB(255, 255, 255);
@@ -65,17 +66,40 @@ std::wstring GetKnownFolder(REFKNOWNFOLDERID fid) {
     return res;
 }
 
-bool EndsWithCaseInsensitive(const std::wstring& str, const std::wstring& suffix) {
-    if (str.size() < suffix.size()) return false;
-    return _wcsicmp(str.c_str() + (str.size() - suffix.size()), suffix.c_str()) == 0;
+std::wstring GetFileNameComponent(const std::wstring& path) {
+    std::wstring p = path;
+    while (p.size() > 1 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    size_t slash = p.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? p : p.substr(slash + 1);
 }
 
+bool HasTrailingFolderName(const std::wstring& dir, const wchar_t* expectedLeaf) {
+    std::wstring leaf = GetFileNameComponent(dir);
+    return !leaf.empty() && _wcsicmp(leaf.c_str(), expectedLeaf) == 0;
+}
+
+// B4: Wait for the actual OS process to terminate (not merely window destruction) so the
+// exe image lock is completely released before overwriting or deleting DCscreenshot.exe!
 void StopRunningApp() {
-    for (int attempt = 0; attempt < 25; ++attempt) {
+    for (int round = 0; round < 3; ++round) {
         HWND h = FindWindowW(kAppHostWndClass, nullptr);
         if (!h) break;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        HANDLE hProc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+
         PostMessageW(h, kAppQuitMsg, 0, 0);
-        Sleep(100);
+
+        if (hProc) {
+            WaitForSingleObject(hProc, 5000);
+            CloseHandle(hProc);
+        } else {
+            for (int i = 0; i < 30 && FindWindowW(kAppHostWndClass, nullptr); ++i) {
+                Sleep(100);
+            }
+            Sleep(250);
+        }
     }
 }
 
@@ -105,26 +129,77 @@ bool CreateShortcut(const std::wstring& lnkPath,
     return SUCCEEDED(pf->Save(lnkPath.c_str(), TRUE));
 }
 
+// S2: Decompress LZMS-packed DCscreenshot.exe embedded in RCDATA using built-in cabinet.dll
 bool WriteEmbeddedAppExe(HINSTANCE hInst, const std::wstring& outPath, DWORD& outSizeBytes) {
     outSizeBytes = 0;
     HRSRC hRes = FindResourceW(hInst, MAKEINTRESOURCEW(IDR_APP_PAYLOAD), RT_RCDATA);
     if (!hRes) return false;
-    DWORD sz = SizeofResource(hInst, hRes);
+    DWORD compSize = SizeofResource(hInst, hRes);
     HGLOBAL hMem = LoadResource(hInst, hRes);
-    if (!hMem || sz == 0) return false;
-    const void* data = LockResource(hMem);
-    if (!data) return false;
+    if (!hMem || compSize == 0) return false;
+    const void* compData = LockResource(hMem);
+    if (!compData) return false;
+
+    DECOMPRESSOR_HANDLE hDecomp = nullptr;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &hDecomp)) {
+        return false;
+    }
+
+    SIZE_T rawBufSize = 0;
+    Decompress(hDecomp, compData, compSize, nullptr, 0, &rawBufSize);
+    if (rawBufSize == 0) {
+        CloseDecompressor(hDecomp);
+        return false;
+    }
+
+    std::vector<BYTE> raw(rawBufSize);
+    SIZE_T actualSize = 0;
+    BOOL decompOk = Decompress(hDecomp, compData, compSize, raw.data(), raw.size(), &actualSize);
+    CloseDecompressor(hDecomp);
+    if (!decompOk || actualSize == 0) {
+        return false;
+    }
 
     HANDLE hFile = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
 
     DWORD written = 0;
-    BOOL ok = WriteFile(hFile, data, sz, &written, nullptr);
+    BOOL ok = WriteFile(hFile, raw.data(), static_cast<DWORD>(actualSize), &written, nullptr);
     CloseHandle(hFile);
-    if (!ok || written != sz) return false;
+    if (!ok || written != static_cast<DWORD>(actualSize)) return false;
 
-    outSizeBytes = sz;
+    outSizeBytes = static_cast<DWORD>(actualSize);
     return true;
+}
+
+// S2: Strip the embedded app payload from the copied Uninstall.exe so Uninstall.exe stays minimal
+void StripPayloadFromUninstaller(const std::wstring& uninstallExePath) {
+    std::vector<WORD> langs;
+    HMODULE hMod = LoadLibraryExW(uninstallExePath.c_str(), nullptr,
+                                  LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (hMod) {
+        EnumResourceLanguagesW(
+            hMod, RT_RCDATA, MAKEINTRESOURCEW(IDR_APP_PAYLOAD),
+            [](HMODULE, LPCWSTR, LPCWSTR, WORD wLang, LONG_PTR lParam) -> BOOL {
+                reinterpret_cast<std::vector<WORD>*>(lParam)->push_back(wLang);
+                return TRUE;
+            },
+            reinterpret_cast<LONG_PTR>(&langs));
+        FreeLibrary(hMod);
+    }
+    if (langs.empty()) {
+        langs.push_back(MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL));
+    }
+
+    HANDLE hUpd = BeginUpdateResourceW(uninstallExePath.c_str(), FALSE);
+    if (!hUpd) return;
+    bool updated = false;
+    for (WORD lang : langs) {
+        if (UpdateResourceW(hUpd, RT_RCDATA, MAKEINTRESOURCEW(IDR_APP_PAYLOAD), lang, nullptr, 0)) {
+            updated = true;
+        }
+    }
+    EndUpdateResourceW(hUpd, !updated);
 }
 
 bool WriteRegSz(HKEY hKey, const wchar_t* name, const std::wstring& val) {
@@ -187,18 +262,32 @@ void DeleteDirectoryRecursive(const std::wstring& dir) {
 }
 
 void ScheduleSelfDelete(const std::wstring& selfExePath, const std::wstring& installDir) {
-    // Spawn a tiny hidden cmd to remove Uninstall.exe and empty installDir right after process exits
     std::wstring cmd = L"/c ping 127.0.0.1 -n 2 >nul & del /f /q \"" + selfExePath +
                        L"\" >nul 2>&1 & rd \"" + installDir + L"\" >nul 2>&1";
     ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd.c_str(), nullptr, SW_HIDE);
 }
 
 int RunUninstaller(bool quiet) {
+    // B3: Require a valid registry installation record — NEVER fall back to GetExeDir()
+    // so running DCscreenshotSetup.exe --uninstall in Downloads cannot delete arbitrary files!
     std::wstring installDir = ReadRegSz(HKEY_CURRENT_USER, kUninstallRegKey, L"InstallLocation");
     if (installDir.empty()) {
-        installDir = dc::GetExeDir();
+        if (!quiet) {
+            MessageBoxW(
+                nullptr,
+                L"未检测到已安装的 DCscreenshot 注册记录，已中止卸载以避免误删当前目录文件。",
+                L"无法卸载 DCscreenshot",
+                MB_OK | MB_ICONWARNING);
+        }
+        return 1;
     }
     installDir = dc::NormalizePath(installDir);
+
+    std::wstring selfPath = dc::NormalizePath(dc::GetExePath());
+    std::wstring selfDir  = dc::NormalizePath(dc::GetExeDir());
+    std::wstring selfName = GetFileNameComponent(selfPath);
+    bool isInstalledUninstaller = (_wcsicmp(selfName.c_str(), L"Uninstall.exe") == 0) &&
+                                  (_wcsicmp(selfDir.c_str(), installDir.c_str()) == 0);
 
     if (!quiet) {
         std::wstring prompt = L"确定要从您的电脑中卸载 DCscreenshot 吗？\n\n安装位置：" + installDir;
@@ -218,7 +307,7 @@ int RunUninstaller(bool quiet) {
         deleteScreenshots = (ans == IDYES);
     }
 
-    // 1. Gracefully exit running DCscreenshot instance
+    // 1. Gracefully exit running DCscreenshot instance and wait for full process termination (B4)
     StopRunningApp();
 
     // 2. Remove autostart registry entry
@@ -243,22 +332,26 @@ int RunUninstaller(bool quiet) {
     }
     if (!startDir.empty()) DeleteDirectoryRecursive(startDir);
 
-    // 4. Delete app files
+    // 4. Delete app files inside the verified installDir
     DeleteFileW(dc::JoinPath(installDir, L"DCscreenshot.exe").c_str());
     DeleteFileW(dc::JoinPath(installDir, L"config.ini").c_str());
     if (deleteScreenshots) {
         DeleteDirectoryRecursive(shotDir);
     } else {
-        // Remove screenshot dir only if completely empty
         RemoveDirectoryW(shotDir.c_str());
     }
 
     // 5. Remove Windows Apps & Features uninstall registry key
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallRegKey);
 
-    // 6. Schedule deletion of Uninstall.exe and empty install folder
-    std::wstring selfPath = dc::GetExePath();
-    ScheduleSelfDelete(selfPath, installDir);
+    // 6. Only self-delete if running as <installDir>\Uninstall.exe; otherwise delete installed Uninstall.exe directly
+    std::wstring installedUninst = dc::JoinPath(installDir, L"Uninstall.exe");
+    if (isInstalledUninstaller) {
+        ScheduleSelfDelete(selfPath, installDir);
+    } else {
+        DeleteFileW(installedUninst.c_str());
+        RemoveDirectoryW(installDir.c_str());
+    }
 
     if (!quiet) {
         std::wstring doneMsg = deleteScreenshots
@@ -271,7 +364,7 @@ int RunUninstaller(bool quiet) {
 
 class InstallerWindow {
 public:
-    InstallerWindow(HINSTANCE hInst) : hInst_(hInst) {}
+    explicit InstallerWindow(HINSTANCE hInst) : hInst_(hInst) {}
 
     ~InstallerWindow() {
         if (fontTitle_) DeleteObject(fontTitle_);
@@ -286,7 +379,6 @@ public:
     int Run() {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = StaticWndProc;
         wc.hInstance = hInst_;
         wc.hIcon = static_cast<HICON>(LoadImageW(hInst_, MAKEINTRESOURCEW(IDI_INSTALLER_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
@@ -403,7 +495,6 @@ private:
         const int contentW = S(kWinW_Dp) - margin * 2;
         headerH_ = S(78);
 
-        // Header text next to icon
         int tx = margin + iconSz + S(14);
         int tw = contentW - iconSz - S(14);
         MoveWindow(lblTitle_, tx, S(16), tw, S(26), TRUE);
@@ -477,8 +568,7 @@ private:
                 if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
                     std::wstring chosen = dc::NormalizePath(path);
                     CoTaskMemFree(path);
-                    if (!EndsWithCaseInsensitive(chosen, L"\\DCscreenshot") &&
-                        !EndsWithCaseInsensitive(chosen, L"DCscreenshot")) {
+                    if (!HasTrailingFolderName(chosen, kAppName)) {
                         chosen = dc::JoinPath(chosen, kAppName);
                     }
                     SetWindowTextW(editDir_, chosen.c_str());
@@ -508,14 +598,12 @@ private:
         EnableWindow(btnInstall_, FALSE);
         SetStatus(L"正在安装 DCscreenshot...", false);
 
-        // Close existing instance if updating
+        // Close existing instance and wait for full kernel process termination (B4)
         StopRunningApp();
 
-        // Create screenshot subfolder
         std::wstring shotDir = dc::JoinPath(installDir, L"screenshot");
         dc::EnsureDirectoryExists(shotDir);
 
-        // Extract main DCscreenshot.exe
         std::wstring appExePath = dc::JoinPath(installDir, L"DCscreenshot.exe");
         DWORD appSize = 0;
         if (!WriteEmbeddedAppExe(hInst_, appExePath, appSize)) {
@@ -524,14 +612,15 @@ private:
             return;
         }
 
-        // Copy installer itself as Uninstall.exe
+        // Copy installer as Uninstall.exe and strip the embedded payload (S2)
         std::wstring uninstallExePath = dc::JoinPath(installDir, L"Uninstall.exe");
         std::wstring selfPath = dc::GetExePath();
         if (_wcsicmp(selfPath.c_str(), uninstallExePath.c_str()) != 0) {
-            CopyFileW(selfPath.c_str(), uninstallExePath.c_str(), FALSE);
+            if (CopyFileW(selfPath.c_str(), uninstallExePath.c_str(), FALSE)) {
+                StripPayloadFromUninstaller(uninstallExePath);
+            }
         }
 
-        // Shortcuts
         bool makeDesktop = (SendMessageW(chkDesktop_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         bool makeStart   = (SendMessageW(chkStart_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         bool launchNow   = (SendMessageW(chkLaunch_, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -560,7 +649,6 @@ private:
             }
         }
 
-        // Register in Windows Settings -> Apps (Uninstall key)
         HKEY hUninst = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstallRegKey, 0, nullptr, 0,
                             KEY_WRITE, nullptr, &hUninst, nullptr) == ERROR_SUCCESS) {
@@ -573,7 +661,7 @@ private:
             WriteRegSz(hUninst, L"QuietUninstallString", L"\"" + uninstallExePath + L"\" --uninstall --quiet");
             if (!desktopLnkPath.empty()) WriteRegSz(hUninst, L"DesktopShortcut", desktopLnkPath);
             if (!startMenuDir.empty())   WriteRegSz(hUninst, L"StartMenuDir", startMenuDir);
-            WriteRegDword(hUninst, L"EstimatedSize", (appSize / 1024) + 512);
+            WriteRegDword(hUninst, L"EstimatedSize", (appSize / 1024) + 256);
             WriteRegDword(hUninst, L"NoModify", 1);
             WriteRegDword(hUninst, L"NoRepair", 1);
             RegCloseKey(hUninst);
@@ -621,7 +709,6 @@ private:
                 RECT bodyRc{ 0, headerH_, rc.right, rc.bottom };
                 FillRect(hdc, &bodyRc, bgBrush_);
 
-                // Header bottom hairline
                 HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(225, 229, 235));
                 HGDIOBJ oldPen = SelectObject(hdc, sepPen);
                 MoveToEx(hdc, 0, headerH_ - 1, nullptr);

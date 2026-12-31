@@ -1,14 +1,18 @@
 #include <winver.h>
+#include <winnt.h>
 #include "../src/installer/installer_res.h"
 #include "payload_path.h"
 
 IDI_INSTALLER_ICON ICON "app.ico"
 1 24 "app.manifest"
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 IDR_APP_PAYLOAD RCDATA APP_PAYLOAD_PATH
 
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     1,1,0,0
+PRODUCTVERSION  1,1,0,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -21,11 +25,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "DCscreenshot"
             VALUE "FileDescription",  "DCscreenshot 安装与卸载向导"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "DCscreenshotSetup"
             VALUE "OriginalFilename", "DCscreenshotSetup.exe"
             VALUE "ProductName",      "DCscreenshot"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

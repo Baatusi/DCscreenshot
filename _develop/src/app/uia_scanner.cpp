@@ -4,7 +4,9 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 
 using Microsoft::WRL::ComPtr;
 
@@ -12,8 +14,13 @@ namespace dc {
 
 namespace {
 
+struct SrwLockGuard {
+    SRWLOCK* lock;
+    explicit SrwLockGuard(SRWLOCK* l) : lock(l) { AcquireSRWLockExclusive(lock); }
+    ~SrwLockGuard() { ReleaseSRWLockExclusive(lock); }
+};
+
 bool IsMeaningfulUiaControl(CONTROLTYPEID ct) {
-    // Skip inline text runs so hovering paragraphs frames the card/group/bubble cleanly
     if (ct == UIA_TextControlTypeId ||
         ct == UIA_SeparatorControlTypeId ||
         ct == UIA_ScrollBarControlTypeId ||
@@ -49,14 +56,17 @@ void AddUniqueRect(std::vector<RECT>& list, const RECT& r) {
     list.push_back(r);
 }
 
-bool ReadCachedBounds(IUIAutomationElement* el, RECT& outRect, bool& outOffscreen, CONTROLTYPEID& outType) {
-    outOffscreen = false;
+inline uint64_t PackGridCell(int gx, int gy) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(gx)) << 32) |
+           static_cast<uint64_t>(static_cast<uint32_t>(gy));
+}
+
+bool ReadCachedBounds(IUIAutomationElement* el, RECT& outRect, CONTROLTYPEID& outType) {
     outType = UIA_CustomControlTypeId;
     if (!el) return false;
 
     BOOL off = FALSE;
     if (SUCCEEDED(el->get_CachedIsOffscreen(&off)) && off) {
-        outOffscreen = true;
         return false;
     }
 
@@ -71,285 +81,349 @@ bool ReadCachedBounds(IUIAutomationElement* el, RECT& outRect, bool& outOffscree
 
 } // namespace
 
+struct UiaScanner::SharedState {
+    volatile LONG refCount = 1;
+    volatile LONG stopFlag = 0;
+
+    int originX = 0;
+    int originY = 0;
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+
+    HWND notifyHwnd = nullptr;
+    UINT notifyMsg = 0;
+
+    // Pending coalesced request (latest wins)
+    int reqWindowId = -1;
+    HWND reqTargetHwnd = nullptr;
+    RECT reqWinScreenRect{};
+    POINT reqScreenPt{};
+    UINT reqDpi = 96;
+    bool reqValid = false;
+
+    // Finished results waiting for UI thread
+    std::vector<UiaScanResult> results;
+
+    // O(1) per-HWND 28dp grid cell deduplication + negative cache (P8)
+    std::unordered_set<HWND> emptyUiaWindows;
+    std::unordered_map<HWND, std::unordered_set<uint64_t>> scannedCells;
+};
+
+void UiaScanner::ReleaseState(SharedState* st) {
+    if (st && InterlockedDecrement(&st->refCount) == 0) {
+        delete st;
+    }
+}
+
 UiaScanner::~UiaScanner() {
     Stop();
 }
 
 void UiaScanner::Start(HWND notifyHwnd, UINT notifyMsg, int originX, int originY) {
     Stop();
-    notifyHwnd_ = notifyHwnd;
-    notifyMsg_ = notifyMsg;
-    originX_ = originX;
-    originY_ = originY;
-    stopFlag_.store(false);
 
-    {
-        std::lock_guard<std::mutex> lk(reqMutex_);
-        pending_ = PendingRequest{};
-    }
-    {
-        std::lock_guard<std::mutex> lk(resMutex_);
-        results_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lk(cacheMutex_);
-        emptyUiaWindows_.clear();
-        scannedSpots_.clear();
+    auto* st = new SharedState{};
+    st->refCount = 2; // 1 for UiaScanner + 1 for worker thread
+    st->originX = originX;
+    st->originY = originY;
+    st->notifyHwnd = notifyHwnd;
+    st->notifyMsg = notifyMsg;
+
+    HANDLE hTh = CreateThread(nullptr, 0, WorkerThreadProc, st, 0, nullptr);
+    if (!hTh) {
+        st->refCount = 1;
+        ReleaseState(st);
+        return;
     }
 
-    worker_ = std::thread(&UiaScanner::WorkerLoop, this);
+    state_ = st;
+    hThread_ = hTh;
 }
 
 void UiaScanner::Stop() {
-    stopFlag_.store(true);
-    reqCv_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
+    if (!state_) return;
+
+    InterlockedExchange(&state_->stopFlag, 1);
+    {
+        SrwLockGuard lk(&state_->lock);
+        state_->notifyHwnd = nullptr;
+        state_->reqValid = false;
     }
-    notifyHwnd_ = nullptr;
+    WakeAllConditionVariable(&state_->cv);
+
+    if (hThread_) {
+        // Wait briefly for quick normal exit; if worker is stuck in a hung third-party app's UIA IPC,
+        // safely detach so Esc / Confirm NEVER freezes the overlay UI (B5).
+        WaitForSingleObject(hThread_, 50);
+        CloseHandle(hThread_);
+        hThread_ = nullptr;
+    }
+
+    ReleaseState(state_);
+    state_ = nullptr;
 }
 
 void UiaScanner::RequestScanAt(int windowId, HWND targetHwnd, const RECT& winScreenRect, POINT screenPt, UINT dpi) {
-    if (stopFlag_.load() || !targetHwnd || !worker_.joinable()) return;
+    if (!state_ || !targetHwnd || InterlockedCompareExchange(&state_->stopFlag, 0, 0) != 0) return;
+
+    int cellSz = std::max(16, ScalePx(28, dpi));
+    int gx = (screenPt.x >= 0) ? (screenPt.x / cellSz) : ((screenPt.x - cellSz + 1) / cellSz);
+    int gy = (screenPt.y >= 0) ? (screenPt.y / cellSz) : ((screenPt.y - cellSz + 1) / cellSz);
+    uint64_t cellKey = PackGridCell(gx, gy);
 
     {
-        std::lock_guard<std::mutex> lk(cacheMutex_);
-        if (emptyUiaWindows_.count(targetHwnd) > 0) return;
-
-        auto it = scannedSpots_.find(targetHwnd);
-        if (it != scannedSpots_.end()) {
-            int radius = ScalePx(28, dpi);
-            for (const auto& p : it->second) {
-                if (std::abs(p.x - screenPt.x) <= radius && std::abs(p.y - screenPt.y) <= radius) {
-                    return; // Already scanned right around this spot!
-                }
-            }
+        SrwLockGuard lk(&state_->lock);
+        if (state_->emptyUiaWindows.count(targetHwnd) > 0) return;
+        auto it = state_->scannedCells.find(targetHwnd);
+        if (it != state_->scannedCells.end() && it->second.count(cellKey) > 0) {
+            return;
         }
-    }
 
-    {
-        std::lock_guard<std::mutex> lk(reqMutex_);
-        pending_.windowId = windowId;
-        pending_.targetHwnd = targetHwnd;
-        pending_.winScreenRect = winScreenRect;
-        pending_.screenPt = screenPt;
-        pending_.dpi = dpi;
-        pending_.valid = true;
+        state_->reqWindowId = windowId;
+        state_->reqTargetHwnd = targetHwnd;
+        state_->reqWinScreenRect = winScreenRect;
+        state_->reqScreenPt = screenPt;
+        state_->reqDpi = dpi;
+        state_->reqValid = true;
     }
-    reqCv_.notify_one();
+    WakeConditionVariable(&state_->cv);
 }
 
 std::vector<UiaScanResult> UiaScanner::TakeResults() {
-    std::lock_guard<std::mutex> lk(resMutex_);
     std::vector<UiaScanResult> out;
-    out.swap(results_);
+    if (!state_) return out;
+    SrwLockGuard lk(&state_->lock);
+    out.swap(state_->results);
     return out;
 }
 
-void UiaScanner::WorkerLoop() {
+DWORD WINAPI UiaScanner::WorkerThreadProc(LPVOID param) {
+    auto* st = static_cast<SharedState*>(param);
+    auto isStopped = [&]() { return InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0; };
+
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hrCom)) return;
+    if (SUCCEEDED(hrCom)) {
+        {
+            ComPtr<IUIAutomation> uia;
+            if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) && uia) {
+                // B5: Bound cross-process UIA connection & transaction timeouts to ~200ms
+                ComPtr<IUIAutomation2> uia2;
+                if (SUCCEEDED(uia.As(&uia2)) && uia2) {
+                    uia2->put_ConnectionTimeout(200);
+                    uia2->put_TransactionTimeout(200);
+                }
 
-    ComPtr<IUIAutomation> uia;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia) {
+                ComPtr<IUIAutomationCacheRequest> cacheReq;
+                if (SUCCEEDED(uia->CreateCacheRequest(&cacheReq)) && cacheReq) {
+                    cacheReq->AddProperty(UIA_BoundingRectanglePropertyId);
+                    cacheReq->AddProperty(UIA_IsOffscreenPropertyId);
+                    cacheReq->AddProperty(UIA_ControlTypePropertyId);
+                    cacheReq->put_TreeScope(static_cast<TreeScope>(TreeScope_Element | TreeScope_Children));
+
+                    ComPtr<IUIAutomationCondition> ctrlCond;
+                    if (SUCCEEDED(uia->get_ControlViewCondition(&ctrlCond)) && ctrlCond) {
+                        cacheReq->put_TreeFilter(ctrlCond.Get());
+                    }
+
+                    std::unordered_map<HWND, ComPtr<IUIAutomationElement>> rootCache;
+
+                    while (!isStopped()) {
+                        int reqWinId = -1;
+                        HWND reqHwnd = nullptr;
+                        RECT reqWinRect{};
+                        POINT reqPt{};
+                        UINT reqDpi = 96;
+
+                        {
+                            SrwLockGuard lk(&st->lock);
+                            while (!isStopped() && !st->reqValid) {
+                                SleepConditionVariableSRW(&st->cv, &st->lock, INFINITE, 0);
+                            }
+                            if (isStopped()) break;
+                            reqWinId   = st->reqWindowId;
+                            reqHwnd    = st->reqTargetHwnd;
+                            reqWinRect = st->reqWinScreenRect;
+                            reqPt      = st->reqScreenPt;
+                            reqDpi     = st->reqDpi;
+                            st->reqValid = false;
+                        }
+
+                        // Coalesce rapid sweeps (~18ms)
+                        Sleep(18);
+                        if (isStopped()) break;
+                        {
+                            SrwLockGuard lk(&st->lock);
+                            if (st->reqValid) {
+                                reqWinId   = st->reqWindowId;
+                                reqHwnd    = st->reqTargetHwnd;
+                                reqWinRect = st->reqWinScreenRect;
+                                reqPt      = st->reqScreenPt;
+                                reqDpi     = st->reqDpi;
+                                st->reqValid = false;
+                            }
+                        }
+
+                        int cellSz = std::max(16, ScalePx(28, reqDpi));
+                        int gx = (reqPt.x >= 0) ? (reqPt.x / cellSz) : ((reqPt.x - cellSz + 1) / cellSz);
+                        int gy = (reqPt.y >= 0) ? (reqPt.y / cellSz) : ((reqPt.y - cellSz + 1) / cellSz);
+                        uint64_t cellKey = PackGridCell(gx, gy);
+
+                        {
+                            SrwLockGuard lk(&st->lock);
+                            if (st->emptyUiaWindows.count(reqHwnd) > 0) continue;
+                            st->scannedCells[reqHwnd].insert(cellKey);
+                        }
+
+                        ComPtr<IUIAutomationElement> rootEl;
+                        bool rootHasCachedKids = false;
+                        auto rootIt = rootCache.find(reqHwnd);
+                        if (rootIt != rootCache.end()) {
+                            rootEl = rootIt->second;
+                            rootHasCachedKids = false;
+                        } else {
+                            if (SUCCEEDED(uia->ElementFromHandleBuildCache(reqHwnd, cacheReq.Get(), &rootEl)) && rootEl) {
+                                rootCache[reqHwnd] = rootEl;
+                                rootHasCachedKids = true;
+                            }
+                        }
+                        if (!rootEl || isStopped()) continue;
+
+                        const DWORD startTick = GetTickCount();
+                        constexpr DWORD kTimeBudgetMs = 140;
+                        constexpr int kMaxDepth = 16;
+                        constexpr int kMaxExpansions = 36;
+
+                        const long long winArea =
+                            static_cast<long long>(std::max<LONG>(1, reqWinRect.right - reqWinRect.left)) *
+                            static_cast<long long>(std::max<LONG>(1, reqWinRect.bottom - reqWinRect.top));
+                        const int minW = std::max(28, ScalePx(26, reqDpi));
+                        const int minH = std::max(22, ScalePx(20, reqDpi));
+
+                        std::vector<RECT> foundLocal;
+                        foundLocal.reserve(32);
+
+                        struct Node {
+                            ComPtr<IUIAutomationElement> el;
+                            int depth;
+                            bool hasCachedChildren;
+                        };
+                        std::vector<Node> stack;
+                        stack.push_back({ rootEl, 0, rootHasCachedKids });
+
+                        int expansions = 0;
+                        int rootDirectChildrenCount = 0;
+                        bool inspectedRoot = false;
+
+                        while (!stack.empty() && !isStopped() && expansions < kMaxExpansions) {
+                            if (GetTickCount() - startTick > kTimeBudgetMs) break;
+
+                            Node cur = std::move(stack.back());
+                            stack.pop_back();
+                            ++expansions;
+
+                            ComPtr<IUIAutomationElement> cachedEl = cur.el;
+                            if (!cur.hasCachedChildren) {
+                                ComPtr<IUIAutomationElement> updated;
+                                if (FAILED(cur.el->BuildUpdatedCache(cacheReq.Get(), &updated)) || !updated) {
+                                    continue;
+                                }
+                                cachedEl = updated;
+                            }
+
+                            ComPtr<IUIAutomationElementArray> kids;
+                            if (FAILED(cachedEl->GetCachedChildren(&kids)) || !kids) continue;
+
+                            int len = 0;
+                            kids->get_Length(&len);
+                            if (cur.depth == 0) {
+                                inspectedRoot = true;
+                                rootDirectChildrenCount = len;
+                            }
+                            if (len <= 0) continue;
+
+                            int scanLimit = std::min(len, 160);
+                            std::vector<std::pair<ComPtr<IUIAutomationElement>, long long>> matchingBranches;
+
+                            for (int i = 0; i < scanLimit && !isStopped(); ++i) {
+                                ComPtr<IUIAutomationElement> ch;
+                                if (FAILED(kids->GetElement(i, &ch)) || !ch) continue;
+
+                                RECT rc{};
+                                CONTROLTYPEID ct = UIA_CustomControlTypeId;
+                                if (!ReadCachedBounds(ch.Get(), rc, ct)) continue;
+
+                                RECT clipped{};
+                                if (!IntersectRectSimple(rc, reqWinRect, clipped)) continue;
+
+                                int cw = clipped.right - clipped.left;
+                                int chH = clipped.bottom - clipped.top;
+                                if (cw < minW || chH < minH) continue;
+
+                                long long area = static_cast<long long>(cw) * static_cast<long long>(chH);
+                                bool meaningful = IsMeaningfulUiaControl(ct);
+
+                                bool isMajorSibling = (len <= 14 && area * 100 >= winArea * 4 && area * 100 < winArea * 95);
+                                bool containsPt = PointInRect(reqPt, clipped);
+
+                                if (meaningful && area * 100 < winArea * 95 && (containsPt || isMajorSibling)) {
+                                    RECT local{
+                                        clipped.left - st->originX,
+                                        clipped.top - st->originY,
+                                        clipped.right - st->originX,
+                                        clipped.bottom - st->originY
+                                    };
+                                    AddUniqueRect(foundLocal, local);
+                                }
+
+                                if (containsPt && cur.depth + 1 < kMaxDepth) {
+                                    matchingBranches.emplace_back(std::move(ch), area);
+                                }
+                            }
+
+                            if (matchingBranches.size() > 1) {
+                                std::sort(matchingBranches.begin(), matchingBranches.end(),
+                                          [](const auto& a, const auto& b) { return a.second > b.second; });
+                            }
+                            for (auto& mb : matchingBranches) {
+                                stack.push_back({ std::move(mb.first), cur.depth + 1, false });
+                            }
+                        }
+
+                        if (inspectedRoot && foundLocal.empty() && expansions <= 4 && rootDirectChildrenCount <= 3 &&
+                            (GetTickCount() - startTick) < 60) {
+                            SrwLockGuard lk(&st->lock);
+                            if (st->scannedCells[reqHwnd].size() >= 2) {
+                                st->emptyUiaWindows.insert(reqHwnd);
+                            }
+                        }
+
+                        if (!foundLocal.empty() && !isStopped()) {
+                            HWND targetNotify = nullptr;
+                            UINT msg = 0;
+                            {
+                                SrwLockGuard lk(&st->lock);
+                                if (!isStopped() && st->notifyHwnd) {
+                                    st->results.push_back(UiaScanResult{ reqWinId, std::move(foundLocal) });
+                                    targetNotify = st->notifyHwnd;
+                                    msg = st->notifyMsg;
+                                }
+                            }
+                            if (targetNotify) {
+                                PostMessageW(targetNotify, msg, 0, 0);
+                            }
+                        }
+                    }
+
+                    rootCache.clear();
+                }
+            }
+        }
         CoUninitialize();
-        return;
     }
 
-    ComPtr<IUIAutomationCacheRequest> cacheReq;
-    if (FAILED(uia->CreateCacheRequest(&cacheReq)) || !cacheReq) {
-        uia.Reset();
-        CoUninitialize();
-        return;
-    }
-
-    cacheReq->AddProperty(UIA_BoundingRectanglePropertyId);
-    cacheReq->AddProperty(UIA_IsOffscreenPropertyId);
-    cacheReq->AddProperty(UIA_ControlTypePropertyId);
-    cacheReq->put_TreeScope(static_cast<TreeScope>(TreeScope_Element | TreeScope_Children));
-
-    ComPtr<IUIAutomationCondition> ctrlCond;
-    if (SUCCEEDED(uia->get_ControlViewCondition(&ctrlCond)) && ctrlCond) {
-        cacheReq->put_TreeFilter(ctrlCond.Get());
-    }
-
-    // Per-session cached root element per HWND (avoids redundant ElementFromHandle RPCs)
-    std::unordered_map<HWND, ComPtr<IUIAutomationElement>> rootCache;
-
-    while (!stopFlag_.load()) {
-        PendingRequest req{};
-        {
-            std::unique_lock<std::mutex> lk(reqMutex_);
-            reqCv_.wait(lk, [&]() { return stopFlag_.load() || pending_.valid; });
-            if (stopFlag_.load()) break;
-            req = pending_;
-            pending_.valid = false;
-        }
-
-        // Brief coalesce pause (~18ms) so rapid mouse sweeps skip intermediate spots effortlessly
-        Sleep(18);
-        if (stopFlag_.load()) break;
-        {
-            std::lock_guard<std::mutex> lk(reqMutex_);
-            if (pending_.valid) {
-                req = pending_;
-                pending_.valid = false;
-            }
-        }
-
-        // Record spot as scanned before running so we don't spin on the same area
-        {
-            std::lock_guard<std::mutex> lk(cacheMutex_);
-            if (emptyUiaWindows_.count(req.targetHwnd) > 0) continue;
-            scannedSpots_[req.targetHwnd].push_back(req.screenPt);
-        }
-
-        ComPtr<IUIAutomationElement> rootEl;
-        bool rootHasCachedKids = false;
-        auto rootIt = rootCache.find(req.targetHwnd);
-        if (rootIt != rootCache.end()) {
-            rootEl = rootIt->second;
-            rootHasCachedKids = false; // Refresh direct children in case Chromium lazily activated UIA
-        } else {
-            if (SUCCEEDED(uia->ElementFromHandleBuildCache(req.targetHwnd, cacheReq.Get(), &rootEl)) && rootEl) {
-                rootCache[req.targetHwnd] = rootEl;
-                rootHasCachedKids = true;
-            }
-        }
-        if (!rootEl || stopFlag_.load()) continue;
-
-        const DWORD startTick = GetTickCount();
-        constexpr DWORD kTimeBudgetMs = 140;
-        constexpr int kMaxDepth = 16;
-        constexpr int kMaxExpansions = 36;
-
-        const long long winArea =
-            static_cast<long long>(std::max<LONG>(1, req.winScreenRect.right - req.winScreenRect.left)) *
-            static_cast<long long>(std::max<LONG>(1, req.winScreenRect.bottom - req.winScreenRect.top));
-        const int minW = std::max(28, ScalePx(26, req.dpi));
-        const int minH = std::max(22, ScalePx(20, req.dpi));
-
-        std::vector<RECT> foundLocal;
-        foundLocal.reserve(32);
-
-        struct Node {
-            ComPtr<IUIAutomationElement> el;
-            int depth;
-            bool hasCachedChildren;
-        };
-
-        std::vector<Node> stack;
-        stack.push_back({ rootEl, 0, rootHasCachedKids });
-
-        int expansions = 0;
-        int rootDirectChildrenCount = 0;
-        bool inspectedRoot = false;
-
-        while (!stack.empty() && !stopFlag_.load() && expansions < kMaxExpansions) {
-            if (GetTickCount() - startTick > kTimeBudgetMs) break;
-
-            Node cur = std::move(stack.back());
-            stack.pop_back();
-            ++expansions;
-
-            ComPtr<IUIAutomationElement> cachedEl = cur.el;
-            if (!cur.hasCachedChildren) {
-                ComPtr<IUIAutomationElement> updated;
-                if (FAILED(cur.el->BuildUpdatedCache(cacheReq.Get(), &updated)) || !updated) {
-                    continue;
-                }
-                cachedEl = updated;
-            }
-
-            ComPtr<IUIAutomationElementArray> kids;
-            if (FAILED(cachedEl->GetCachedChildren(&kids)) || !kids) continue;
-
-            int len = 0;
-            kids->get_Length(&len);
-            if (cur.depth == 0) {
-                inspectedRoot = true;
-                rootDirectChildrenCount = len;
-            }
-            if (len <= 0) continue;
-
-            // Cap pathological flat lists so we never stall on huge DOM tables
-            int scanLimit = std::min(len, 160);
-            std::vector<std::pair<ComPtr<IUIAutomationElement>, long long>> matchingBranches;
-
-            for (int i = 0; i < scanLimit && !stopFlag_.load(); ++i) {
-                ComPtr<IUIAutomationElement> ch;
-                if (FAILED(kids->GetElement(i, &ch)) || !ch) continue;
-
-                RECT rc{};
-                bool offscreen = false;
-                CONTROLTYPEID ct = UIA_CustomControlTypeId;
-                if (!ReadCachedBounds(ch.Get(), rc, offscreen, ct)) continue;
-
-                RECT clipped{};
-                if (!IntersectRectSimple(rc, req.winScreenRect, clipped)) continue;
-
-                int cw = clipped.right - clipped.left;
-                int chH = clipped.bottom - clipped.top;
-                if (cw < minW || chH < minH) continue;
-
-                long long area = static_cast<long long>(cw) * static_cast<long long>(chH);
-                bool meaningful = IsMeaningfulUiaControl(ct);
-
-                // Cache major layout siblings (e.g. Sidebar / ChatArea / EditorPane) proactively!
-                bool isMajorSibling = (len <= 14 && area * 100 >= winArea * 4 && area * 100 < winArea * 95);
-                bool containsPt = PointInRect(req.screenPt, clipped);
-
-                if (meaningful && area * 100 < winArea * 95 && (containsPt || isMajorSibling)) {
-                    RECT local{
-                        clipped.left - originX_,
-                        clipped.top - originY_,
-                        clipped.right - originX_,
-                        clipped.bottom - originY_
-                    };
-                    AddUniqueRect(foundLocal, local);
-                }
-
-                if (containsPt && cur.depth + 1 < kMaxDepth) {
-                    matchingBranches.emplace_back(std::move(ch), area);
-                }
-            }
-
-            // Push matching branches onto DFS stack (larger first so smaller / deeper runs first,
-            // while still allowing backtracking out of empty siblings like Intermediate D3D Window!)
-            if (matchingBranches.size() > 1) {
-                std::sort(matchingBranches.begin(), matchingBranches.end(),
-                          [](const auto& a, const auto& b) { return a.second > b.second; });
-            }
-            for (auto& mb : matchingBranches) {
-                stack.push_back({ std::move(mb.first), cur.depth + 1, false });
-            }
-        }
-
-        // Negative-cache windows that expose zero meaningful UIA children (e.g. GPU Skia canvas like WeChat 4.x)
-        // Only mark negative if we completed quickly without hitting timeout (not a lazy Chromium wake-up!)
-        if (inspectedRoot && foundLocal.empty() && expansions <= 4 && rootDirectChildrenCount <= 3 &&
-            (GetTickCount() - startTick) < 60) {
-            std::lock_guard<std::mutex> lk(cacheMutex_);
-            // Wait until at least 2 probes on this HWND return empty (gives Chromium/Electron 1 chance to wake up)
-            if (scannedSpots_[req.targetHwnd].size() >= 2) {
-                emptyUiaWindows_.insert(req.targetHwnd);
-            }
-        }
-
-        if (!foundLocal.empty() && !stopFlag_.load() && notifyHwnd_) {
-            {
-                std::lock_guard<std::mutex> lk(resMutex_);
-                results_.push_back(UiaScanResult{ req.windowId, std::move(foundLocal) });
-            }
-            PostMessageW(notifyHwnd_, notifyMsg_, 0, 0);
-        }
-    }
-
-    rootCache.clear();
-    ctrlCond.Reset();
-    cacheReq.Reset();
-    uia.Reset();
-    CoUninitialize();
+    ReleaseState(st);
+    return 0;
 }
 
 } // namespace dc

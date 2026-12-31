@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DCscreenshot VERSION 1.0.0 LANGUAGES CXX RC)
+project(DCscreenshot VERSION 1.1.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,17 +13,30 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+# S1: Size-oriented Release flags (/O1 + /Gw + /GR- + /GL); hot pixel loops opt into #pragma optimize("t", on)
+string(REGEX REPLACE "/O[0-9]" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
     $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
     $<$<COMPILE_LANGUAGE:CXX>:/W4>
     $<$<COMPILE_LANGUAGE:CXX>:/permissive->
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O2>
+    $<$<COMPILE_LANGUAGE:CXX>:/GR->
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gw>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/GL>
 )
 
 # Force UTF-8 codepage for .rc files so Chinese version strings compile identically on any locale
 set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
+
+# --- 0. Native Build-Time LZMS Payload Compressor (S2, zero third-party tools) ---
+add_executable(pack_lzms tools/pack_lzms.cpp)
+target_link_libraries(pack_lzms PRIVATE cabinet)
+target_link_options(pack_lzms PRIVATE
+    $<$<CONFIG:Release>:/LTCG>
+    $<$<CONFIG:Release>:/OPT:REF>
+    $<$<CONFIG:Release>:/OPT:ICF>
+)
 
 # --- 1. Main Portable Application: DCscreenshot.exe ---
 add_executable(DCscreenshot WIN32
@@ -38,6 +51,10 @@ add_executable(DCscreenshot WIN32
     src/app/image_io.cpp
     src/app/overlay.cpp
     src/app/settings_ui.cpp
+    src/app/recorder/wgc_source.cpp
+    src/app/recorder/mf_encoder.cpp
+    src/app/recorder/record_hud.cpp
+    src/app/recorder/record_session.cpp
     resources/app.rc
 )
 
@@ -53,10 +70,10 @@ target_link_libraries(DCscreenshot PRIVATE
     dwmapi
     shell32
     ole32
-    oleaut32
     comctl32
     advapi32
     shcore
+    mfuuid
     uuid
 )
 
@@ -68,24 +85,23 @@ target_link_options(DCscreenshot PRIVATE
     $<$<CONFIG:Release>:/OPT:ICF>
 )
 
-# Stage DCscreenshot.exe via explicit OUTPUT rule so both Ninja and MSBuild track dependencies cleanly
+# Stage portable DCscreenshot.exe to project root and compress payload with LZMS (S2)
 set(RELEASE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
-set(STAGED_APP_EXE "${CMAKE_CURRENT_BINARY_DIR}/staged_DCscreenshot.exe")
+set(STAGED_APP_LZMS "${CMAKE_CURRENT_BINARY_DIR}/staged_DCscreenshot.lzms")
 add_custom_command(
-    OUTPUT "${STAGED_APP_EXE}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:DCscreenshot>" "${STAGED_APP_EXE}"
+    OUTPUT "${STAGED_APP_LZMS}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_ROOT}/screenshot"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:DCscreenshot>" "${RELEASE_ROOT}/DCscreenshot.exe"
-    DEPENDS DCscreenshot
-    COMMENT "Staging portable DCscreenshot.exe to project root"
+    COMMAND "$<TARGET_FILE:pack_lzms>" "$<TARGET_FILE:DCscreenshot>" "${STAGED_APP_LZMS}"
+    DEPENDS DCscreenshot pack_lzms
+    COMMENT "Staging portable DCscreenshot.exe and compressing LZMS installer payload"
 )
-add_custom_target(stage_app DEPENDS "${STAGED_APP_EXE}")
+add_custom_target(stage_app DEPENDS "${STAGED_APP_LZMS}")
 
 # --- 2. Native Installer & System Uninstaller: DCscreenshotSetup.exe ---
-# Generate a tiny header defining APP_PAYLOAD_PATH with forward slashes so rc.exe always locates it reliably
 set(PAYLOAD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/payload_path.h")
-file(TO_CMAKE_PATH "${STAGED_APP_EXE}" STAGED_APP_EXE_FWD)
-file(WRITE "${PAYLOAD_HEADER}" "#define APP_PAYLOAD_PATH \"${STAGED_APP_EXE_FWD}\"\n")
+file(TO_CMAKE_PATH "${STAGED_APP_LZMS}" STAGED_APP_LZMS_FWD)
+file(WRITE "${PAYLOAD_HEADER}" "#define APP_PAYLOAD_PATH \"${STAGED_APP_LZMS_FWD}\"\n")
 
 add_executable(DCscreenshotSetup WIN32
     src/installer/installer_main.cpp
@@ -100,9 +116,8 @@ target_include_directories(DCscreenshotSetup PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 
-# Rely on generated payload_path.h (immune to Windows shell quote escaping)
 set_source_files_properties(resources/installer.rc PROPERTIES
-    OBJECT_DEPENDS "${STAGED_APP_EXE}"
+    OBJECT_DEPENDS "${STAGED_APP_LZMS}"
 )
 
 target_link_libraries(DCscreenshotSetup PRIVATE
@@ -110,10 +125,10 @@ target_link_libraries(DCscreenshotSetup PRIVATE
     gdi32
     shell32
     ole32
-    oleaut32
     comctl32
     advapi32
     shcore
+    cabinet
     uuid
 )
 

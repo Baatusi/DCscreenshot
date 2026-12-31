@@ -14,14 +14,22 @@ enum class ImageFormat {
 };
 
 struct AppConfig {
-    // Hotkey (default: Ctrl + Alt + '+')
+    // Screenshot hotkey (default: Ctrl + Alt + '+')
     UINT hotkeyModifiers = MOD_CONTROL | MOD_ALT;
-    UINT hotkeyVk = VK_OEM_PLUS; // Also auto-binds VK_ADD when VK_OEM_PLUS or VK_ADD!
+    UINT hotkeyVk = VK_OEM_PLUS; // Also auto-binds VK_ADD when VK_OEM_PLUS or VK_ADD
+
+    // Silent screen recording hotkey (default: Ctrl + Alt + R)
+    UINT recordHotkeyModifiers = MOD_CONTROL | MOD_ALT;
+    UINT recordHotkeyVk = 'R';
 
     // Relative by default: .\screenshot
     std::wstring saveDir = L"screenshot";
     ImageFormat imageFormat = ImageFormat::PNG;
     int jpgQuality = 95;
+
+    // Silent MP4 recording options
+    int recordFps = 30;       // 30 or 60
+    bool recordCursor = true; // Capture mouse cursor in MP4
 
     bool saveToFile = true;
     bool copyToClipboard = true;

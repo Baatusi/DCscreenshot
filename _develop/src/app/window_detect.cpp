@@ -1,5 +1,4 @@
 #include "window_detect.h"
-#include "../common/dpi.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
@@ -8,6 +7,18 @@
 namespace dc {
 
 namespace {
+
+inline long long RectArea(const RECT& r) {
+    return static_cast<long long>(std::max<LONG>(0, r.right - r.left)) *
+           static_cast<long long>(std::max<LONG>(0, r.bottom - r.top));
+}
+
+inline bool NearSameRect(const RECT& a, const RECT& b) {
+    return std::abs(a.left - b.left) <= 4 &&
+           std::abs(a.top - b.top) <= 4 &&
+           std::abs(a.right - b.right) <= 4 &&
+           std::abs(a.bottom - b.bottom) <= 4;
+}
 
 bool IntersectRectSimple(const RECT& a, const RECT& b, RECT& out) {
     out.left   = std::max(a.left, b.left);
@@ -25,7 +36,7 @@ bool IsIgnoredSystemClass(HWND hwnd) {
            wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
            wcscmp(cls, L"EdgeUiInputWndClass") == 0 ||
            wcscmp(cls, L"DummyDWMListenerWindow") == 0 ||
-           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 && GetWindowTextLengthW(hwnd) == 0;
+           (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 && GetWindowTextLengthW(hwnd) == 0);
 }
 
 bool IsWindowCloaked(HWND hwnd) {
@@ -43,21 +54,19 @@ bool GetVisualWindowRect(HWND hwnd, RECT& out) {
 
 struct ChildEnumCtx {
     RECT parentScreenRect;
+    long long parentArea;
     int originX;
     int originY;
     std::vector<RECT>* children;
 };
 
 bool IsHeaderChromeChildClass(const wchar_t* cls, const RECT& childRect, const RECT& parentRect) {
-    // Windows 11 title bar scaffolding always belongs to whole-window header
     if (wcscmp(cls, L"TITLE_BAR_SCAFFOLDING_WINDOW_CLASS") == 0) {
         return true;
     }
     int parentH = parentRect.bottom - parentRect.top;
     int childH  = childRect.bottom - childRect.top;
     int relTop  = childRect.top - parentRect.top;
-    // Top-docked WinUI/XAML header bars (e.g., Win11 File Explorer tabs + address + command bar)
-    // and classic Win32 ReBar/Toolbar headers should select the whole window instead of splitting the header
     bool inTopHeaderBand = (relTop <= 20) && (parentH > 0) && (childH * 100 < parentH * 45);
     if (inTopHeaderBand) {
         if (wcscmp(cls, L"Microsoft.UI.Content.DesktopChildSiteBridge") == 0 ||
@@ -85,6 +94,9 @@ BOOL CALLBACK EnumChildProc(HWND hwnd, LPARAM lParam) {
     int w = clipped.right - clipped.left;
     int h = clipped.bottom - clipped.top;
     if (w < 16 || h < 16) return TRUE;
+
+    long long area = static_cast<long long>(w) * static_cast<long long>(h);
+    if (area * 100 >= ctx->parentArea * 95) return TRUE;
 
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, 128) > 0) {
@@ -129,7 +141,6 @@ BOOL CALLBACK EnumTopProc(HWND hwnd, LPARAM lParam) {
         if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags)) {
             if ((flags & LWA_ALPHA) && alpha == 0) return TRUE;
         }
-        // Ignore click-through transparent HUD overlays
         if (exStyle & WS_EX_TRANSPARENT) return TRUE;
     }
 
@@ -154,24 +165,22 @@ BOOL CALLBACK EnumTopProc(HWND hwnd, LPARAM lParam) {
     };
     wchar_t topCls[128]{};
     if (GetClassNameW(hwnd, topCls, 128) > 0 && wcscmp(topCls, L"CabinetWClass") == 0) {
-        // File Explorer already exposes clean Win32 body panes while keeping its top 204px WinUI bar as whole-window
         dw.skipUia = true;
     }
 
-    ChildEnumCtx cctx{ clipped, ctx->originX, ctx->originY, &dw.children };
-    EnumChildWindows(hwnd, EnumChildProc, reinterpret_cast<LPARAM>(&cctx));
-
+    // P5: do NOT call EnumChildWindows here — lazily enumerate only when cursor actually hovers this window!
     ctx->windows->push_back(std::move(dw));
     return TRUE;
 }
 
 } // namespace
 
-void WindowDetector::Snapshot(int originX, int originY, int width, int height) {
+void WindowDetector::Snapshot(int originX, int originY, int width, int height, const MonitorCache* monitors) {
     originX_ = originX;
     originY_ = originY;
     width_ = width;
     height_ = height;
+    monitors_ = monitors;
     windows_.clear();
     windows_.reserve(64);
 
@@ -185,65 +194,78 @@ void WindowDetector::Snapshot(int originX, int originY, int width, int height) {
     EnumWindows(EnumTopProc, reinterpret_cast<LPARAM>(&ctx));
 }
 
-WindowHitResult WindowDetector::HitTestHierarchyLocal(POINT localPt) const {
+void WindowDetector::SortAndDeduplicateChildren(DetectedWindow& win) {
+    if (win.children.empty()) return;
+    std::sort(win.children.begin(), win.children.end(), [](const RECT& a, const RECT& b) {
+        return RectArea(a) > RectArea(b);
+    });
+
+    std::vector<RECT> unique;
+    unique.reserve(win.children.size());
+    for (const auto& r : win.children) {
+        if (NearSameRect(r, win.rect)) continue;
+        bool dup = false;
+        for (const auto& u : unique) {
+            if (NearSameRect(r, u)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) unique.push_back(r);
+    }
+    win.children.swap(unique);
+}
+
+void WindowDetector::EnsureChildrenLoaded(DetectedWindow& win) {
+    if (win.childrenLoaded) return;
+    win.childrenLoaded = true;
+    if (!win.hwnd || !IsWindow(win.hwnd)) return;
+
+    ChildEnumCtx cctx{
+        win.screenRect,
+        RectArea(win.screenRect),
+        originX_,
+        originY_,
+        &win.children
+    };
+    EnumChildWindows(win.hwnd, EnumChildProc, reinterpret_cast<LPARAM>(&cctx));
+    SortAndDeduplicateChildren(win);
+}
+
+WindowHitResult WindowDetector::HitTestHierarchyLocal(POINT localPt, bool topLevelOnly) {
     WindowHitResult result;
-
-    auto rectArea = [](const RECT& r) -> long long {
-        return static_cast<long long>(std::max<LONG>(0, r.right - r.left)) *
-               static_cast<long long>(std::max<LONG>(0, r.bottom - r.top));
-    };
-
-    auto nearSameRect = [](const RECT& a, const RECT& b) -> bool {
-        return std::abs(a.left - b.left) <= 4 &&
-               std::abs(a.top - b.top) <= 4 &&
-               std::abs(a.right - b.right) <= 4 &&
-               std::abs(a.bottom - b.bottom) <= 4;
-    };
 
     // 1. Walk top-level windows strictly in Z-order (front-to-back)
     for (size_t wi = 0; wi < windows_.size(); ++wi) {
-        const auto& win = windows_[wi];
+        auto& win = windows_[wi];
         if (localPt.x >= win.rect.left && localPt.x < win.rect.right &&
             localPt.y >= win.rect.top  && localPt.y < win.rect.bottom) {
 
             result.windowId = static_cast<int>(wi);
+            result.rects.reserve(topLevelOnly ? 1 : 8);
             // Index 0 is ALWAYS the entire top-level application window
             result.rects.push_back(win.rect);
 
-            // Collect distinct nested sub-regions for optional mouse-wheel / Tab drill-down
-            long long parentArea = rectArea(win.rect);
-            std::vector<RECT> subRects;
+            if (topLevelOnly) {
+                result.defaultLevel = 0;
+                return result;
+            }
+
+            EnsureChildrenLoaded(win);
+
+            // Children are already pre-sorted descending by area & deduplicated (P8)
             for (const auto& ch : win.children) {
                 if (localPt.x >= ch.left && localPt.x < ch.right &&
                     localPt.y >= ch.top  && localPt.y < ch.bottom) {
-                    long long a = rectArea(ch);
-                    if (a > 0 && a * 100 < parentArea * 95) {
-                        subRects.push_back(ch);
-                    }
-                }
-            }
-
-            std::sort(subRects.begin(), subRects.end(), [&](const RECT& a, const RECT& b) {
-                return rectArea(a) > rectArea(b);
-            });
-
-            for (const auto& sr : subRects) {
-                bool dup = false;
-                for (const auto& existing : result.rects) {
-                    if (nearSameRect(sr, existing)) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    result.rects.push_back(sr);
+                    result.rects.push_back(ch);
                 }
             }
 
             // Hybrid WeChat-style default target:
             // - Top title/header zone or outer window rim -> Whole application window (index 0)
             // - Lower / inner content area over a real child component -> Tightest sub-component (last index)
-            UINT dpi = GetMonitorDpiAtPoint(POINT{ localPt.x + originX_, localPt.y + originY_ });
+            UINT dpi = monitors_ ? monitors_->GetDpiAtLocal(localPt)
+                                 : GetMonitorDpiAtPoint(POINT{ localPt.x + originX_, localPt.y + originY_ });
             int winH = win.rect.bottom - win.rect.top;
             int headerZonePx = std::min(ScalePx(52, dpi), winH / 4);
             int rimPx = ScalePx(10, dpi);
@@ -263,33 +285,19 @@ WindowHitResult WindowDetector::HitTestHierarchyLocal(POINT localPt) const {
         }
     }
 
-    // 2. Fallback: whole monitor containing cursor
+    // 2. Fallback: whole monitor containing cursor (using MonitorCache, P2)
     result.windowId = -1;
-    POINT screenPt{ localPt.x + originX_, localPt.y + originY_ };
-    HMONITOR mon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
-    if (mon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            result.rects.push_back(RECT{
-                mi.rcMonitor.left - originX_,
-                mi.rcMonitor.top - originY_,
-                mi.rcMonitor.right - originX_,
-                mi.rcMonitor.bottom - originY_
-            });
-            return result;
-        }
+    if (monitors_) {
+        result.rects.push_back(monitors_->GetMonitorRectLocal(localPt));
+    } else {
+        result.rects.push_back(RECT{ 0, 0, width_, height_ });
     }
-
-    result.rects.push_back(RECT{ 0, 0, width_, height_ });
     return result;
 }
 
-RECT WindowDetector::HitTestLocal(POINT localPt) const {
-    auto res = HitTestHierarchyLocal(localPt);
-    if (res.rects.empty()) return RECT{ 0, 0, width_, height_ };
-    int idx = std::clamp(res.defaultLevel, 0, static_cast<int>(res.rects.size()) - 1);
-    return res.rects[idx];
+HWND WindowDetector::GetWindowHwnd(int windowId) const {
+    if (windowId < 0 || static_cast<size_t>(windowId) >= windows_.size()) return nullptr;
+    return windows_[static_cast<size_t>(windowId)].hwnd;
 }
 
 bool WindowDetector::GetWindowForUia(int windowId, HWND& outHwnd, RECT& outScreenRect) const {
@@ -306,29 +314,28 @@ bool WindowDetector::MergeUiaRects(int windowId, const std::vector<RECT>& localR
         return false;
     }
     auto& win = windows_[static_cast<size_t>(windowId)];
-    auto nearSame = [](const RECT& a, const RECT& b) {
-        return std::abs(a.left - b.left) <= 4 &&
-               std::abs(a.top - b.top) <= 4 &&
-               std::abs(a.right - b.right) <= 4 &&
-               std::abs(a.bottom - b.bottom) <= 4;
-    };
+    EnsureChildrenLoaded(win);
 
-    bool addedAny = false;
+    size_t prevCount = win.children.size();
     for (const auto& r : localRects) {
-        if (nearSame(r, win.rect)) continue;
+        if (NearSameRect(r, win.rect)) continue;
         bool dup = false;
         for (const auto& existing : win.children) {
-            if (nearSame(r, existing)) {
+            if (NearSameRect(r, existing)) {
                 dup = true;
                 break;
             }
         }
         if (!dup) {
             win.children.push_back(r);
-            addedAny = true;
         }
     }
-    return addedAny;
+
+    if (win.children.size() != prevCount) {
+        SortAndDeduplicateChildren(win);
+        return true;
+    }
+    return false;
 }
 
 } // namespace dc
