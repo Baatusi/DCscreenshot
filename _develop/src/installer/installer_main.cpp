@@ -26,7 +26,7 @@ constexpr UINT kAppQuitMsg                  = WM_APP + 4;
 constexpr const wchar_t* kUninstallRegKey   = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DCscreenshot";
 constexpr const wchar_t* kRunRegKey         = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t* kAppName           = L"DCscreenshot";
-constexpr const wchar_t* kAppVersion        = L"1.1.0";
+constexpr const wchar_t* kAppVersion        = L"1.2.0";
 
 constexpr COLORREF kBgColor     = RGB(248, 249, 251);
 constexpr COLORREF kHeaderBg    = RGB(255, 255, 255);
