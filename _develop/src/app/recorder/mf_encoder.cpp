@@ -210,6 +210,8 @@ bool MfMp4Encoder::Start(
 
     outError = L"初始化 H.264 MP4 编码器失败（请检查输出目录写权限或视频尺寸）。";
     Abort();
+    // CreateSinkWriterFromURL may already have created an empty file before a later step failed
+    DeleteFileW(outMp4Path.c_str());
     return false;
 }
 
@@ -333,8 +335,11 @@ int MfMp4Encoder::PickFreeGpuSlot() {
             return idx;
         }
     }
+    // All slots still referenced by the async MFT: round-robin, but never overwrite the surface that was
+    // handed to the encoder most recently (most likely still queued), which would tear that frame.
     int idx = nextSlot_;
-    nextSlot_ = (nextSlot_ + 1) % activeNv12Slots_;
+    if (idx == lastGpuSlot_) idx = (idx + 1) % activeNv12Slots_;
+    nextSlot_ = (idx + 1) % activeNv12Slots_;
     return idx;
 }
 
@@ -520,27 +525,49 @@ bool MfMp4Encoder::ConvertBgraToNv12Cpu(ID3D11Texture2D* srcTex, int srcW, int s
         std::memset(uvPlane, 128, static_cast<size_t>(outW_) * static_cast<size_t>(outH_ / 2));
     }
 
-    for (int dy = 0; dy < dstH; ++dy) {
-        int outY = dstRect.top + dy;
-        int sy = (dy * cropH) / dstH;
-        const uint8_t* sRow = srcBase + static_cast<size_t>(sy) * mapped.RowPitch;
-        uint8_t* yRow = yPlane + static_cast<size_t>(outY) * outW_ + dstRect.left;
-        uint8_t* uvRow = ((outY & 1) == 0) ? (uvPlane + static_cast<size_t>(outY / 2) * outW_ + dstRect.left) : nullptr;
-
+    // PERF: Cache the nearest-neighbour column map (byte offsets) so the inner loop has no integer divisions
+    if (cpuXMapSrcW_ != cropW || cpuXMapDstW_ != dstW || static_cast<int>(cpuXMap_.size()) != dstW) {
+        cpuXMap_.resize(static_cast<size_t>(dstW));
         for (int dx = 0; dx < dstW; ++dx) {
-            int sx = (dx * cropW) / dstW;
-            const uint8_t* px = sRow + static_cast<size_t>(sx) * 4;
-            int b = px[0], g = px[1], r = px[2];
+            cpuXMap_[static_cast<size_t>(dx)] = ((dx * cropW) / dstW) * 4;
+        }
+        cpuXMapSrcW_ = cropW;
+        cpuXMapDstW_ = dstW;
+    }
+    const int* xMap = cpuXMap_.data();
 
-            int yVal = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            yRow[dx] = static_cast<uint8_t>(std::clamp(yVal, 16, 235));
+    auto lumaOf = [](int r, int g, int b) {
+        return std::clamp(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16, 16, 235);
+    };
 
-            if (uvRow && (dx & 1) == 0) {
-                int uVal = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-                int vVal = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                uvRow[dx + 0] = static_cast<uint8_t>(std::clamp(uVal, 16, 240));
-                uvRow[dx + 1] = static_cast<uint8_t>(std::clamp(vVal, 16, 240));
-            }
+    // dstRect origin and size are always even (ComputeAspectFitDestRect), so process 2x2 blocks:
+    // 4 luma samples + 1 chroma sample averaged over the block (avoids point-sampled chroma aliasing on text).
+    for (int dy = 0; dy + 1 < dstH; dy += 2) {
+        const int outY = dstRect.top + dy;
+        const uint8_t* sRow0 = srcBase + static_cast<size_t>((dy * cropH) / dstH) * mapped.RowPitch;
+        const uint8_t* sRow1 = srcBase + static_cast<size_t>(((dy + 1) * cropH) / dstH) * mapped.RowPitch;
+        uint8_t* yRow0 = yPlane + static_cast<size_t>(outY) * outW_ + dstRect.left;
+        uint8_t* yRow1 = yRow0 + outW_;
+        uint8_t* uvRow = uvPlane + static_cast<size_t>(outY / 2) * outW_ + dstRect.left;
+
+        for (int dx = 0; dx + 1 < dstW; dx += 2) {
+            const uint8_t* p00 = sRow0 + xMap[dx];
+            const uint8_t* p01 = sRow0 + xMap[dx + 1];
+            const uint8_t* p10 = sRow1 + xMap[dx];
+            const uint8_t* p11 = sRow1 + xMap[dx + 1];
+
+            yRow0[dx]     = static_cast<uint8_t>(lumaOf(p00[2], p00[1], p00[0]));
+            yRow0[dx + 1] = static_cast<uint8_t>(lumaOf(p01[2], p01[1], p01[0]));
+            yRow1[dx]     = static_cast<uint8_t>(lumaOf(p10[2], p10[1], p10[0]));
+            yRow1[dx + 1] = static_cast<uint8_t>(lumaOf(p11[2], p11[1], p11[0]));
+
+            const int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+            const int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+            const int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+            const int uVal = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
+            const int vVal = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+            uvRow[dx + 0] = static_cast<uint8_t>(std::clamp(uVal, 16, 240));
+            uvRow[dx + 1] = static_cast<uint8_t>(std::clamp(vVal, 16, 240));
         }
     }
 
@@ -692,6 +719,9 @@ void MfMp4Encoder::Abort() {
     bgraStaging_.Reset();
     bgraStagingW_ = 0;
     bgraStagingH_ = 0;
+    cpuXMap_.clear();
+    cpuXMapSrcW_ = 0;
+    cpuXMapDstW_ = 0;
     vp_.Reset();
     vpEnum_.Reset();
     vpInW_ = 0;

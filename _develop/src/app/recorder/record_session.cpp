@@ -343,6 +343,9 @@ void RecordSession::RunWorker(const std::shared_ptr<WorkerState>& st) {
 
     st->SignalInitResult(true, L"");
 
+    // Capture pacing is latency-sensitive: keep the worker ahead of normal-priority background work
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     // High-resolution kernel waitable timer (zero winmm.dll dependency)
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!hTimer) {
@@ -354,130 +357,133 @@ void RecordSession::RunWorker(const std::shared_ptr<WorkerState>& st) {
     const LONGLONG frameDuration100ns = 10000000LL / fps;
     const LONGLONG twoFramesTicks = (qpcFreq.QuadPart * 2) / fps;
 
-    // Wait briefly (up to ~600ms) for WGC to deliver the very first GPU frame before pacing starts
-    WgcFrameInfo frameInfo{};
-    bool gotFirstFrame = false;
-    bool autoStoppedByWindowClose = false;
-    for (int waitIdx = 0; waitIdx < 60; ++waitIdx) {
-        if (WaitForSingleObject(st->stopEvent, 0) == WAIT_OBJECT_0) break;
-        if (wgc.AcquireLatestFrame(frameInfo)) {
-            gotFirstFrame = true;
-            break;
-        }
-        if (frameInfo.windowClosed) {
-            autoStoppedByWindowClose = true;
-            break;
-        }
-        Sleep(10);
-    }
-
     // BUG-02: Anchor video PTS and HUD elapsedMs to real unpaused QPC wall-clock time
     // so frame drops NEVER turn the MP4 into a fast-forward time-lapse or desync the timer!
+    // The timeline origin (segmentStartQpc) is re-anchored when the very first frame is encoded.
     LONGLONG accumActiveQpc = 0;
     LARGE_INTEGER segmentStartQpc{};
     LARGE_INTEGER paceBaseQpc{};
     QueryPerformanceCounter(&segmentStartQpc);
     paceBaseQpc = segmentStartQpc;
 
+    WgcFrameInfo frameInfo{};
+    bool autoStoppedByWindowClose = false;
     uint64_t paceStep = 0;
     bool wasPaused = false;
     LONGLONG lastPts100ns = -1;
     uint64_t encodedFrames = 0;
     bool writeFailed = false;
-    bool havePendingFirstFrame = gotFirstFrame;
+    // Set when WGC delivered new content that has not been encoded yet (e.g. frames drained while paused),
+    // so the encoder never reuses a stale cached NV12 surface after resume.
+    bool contentDirty = false;
 
-    if (gotFirstFrame) {
-        while (WaitForSingleObject(st->stopEvent, 0) != WAIT_OBJECT_0) {
-            if (InterlockedCompareExchange(&st->pausedFlag, 0, 0) != 0) {
-                if (!wasPaused) {
+    // Note: there is no fixed "first frame" deadline any more. Minimized / occluded windows deliver no WGC
+    // frames until restored; the loop simply keeps waiting instead of aborting the session after 600ms
+    // while the HUD is still on screen.
+    while (WaitForSingleObject(st->stopEvent, 0) != WAIT_OBJECT_0) {
+        if (InterlockedCompareExchange(&st->pausedFlag, 0, 0) != 0) {
+            if (!wasPaused) {
+                if (encodedFrames > 0) {
                     LARGE_INTEGER pauseQpc{};
                     QueryPerformanceCounter(&pauseQpc);
                     accumActiveQpc += std::max<LONGLONG>(0, pauseQpc.QuadPart - segmentStartQpc.QuadPart);
                     InterlockedExchange64(&st->elapsedMs, QpcTicksToMs(accumActiveQpc, qpcFreq.QuadPart));
-                    wasPaused = true;
                 }
-                // BUG-15: Auto-stop even while paused if the recorded window is closed
-                if (wgc.IsTargetClosed()) {
-                    autoStoppedByWindowClose = true;
-                    break;
-                }
-                if (WaitForSingleObject(st->stopEvent, 40) == WAIT_OBJECT_0) break;
-                continue;
+                wasPaused = true;
             }
+            // Keep draining the WGC frame pool while paused: otherwise the 2-buffer pool fills with frames
+            // from the moment of pausing and the first frames after resume show stale content.
+            // AcquireLatestFrame also reports target closure (BUG-15: auto-stop even while paused).
+            if (wgc.AcquireLatestFrame(frameInfo)) {
+                if (frameInfo.hasNewFrame) contentDirty = true;
+            } else if (frameInfo.windowClosed) {
+                autoStoppedByWindowClose = true;
+                break;
+            }
+            if (WaitForSingleObject(st->stopEvent, 40) == WAIT_OBJECT_0) break;
+            continue;
+        }
 
-            if (wasPaused) {
-                QueryPerformanceCounter(&segmentStartQpc);
-                paceBaseQpc = segmentStartQpc;
+        if (wasPaused) {
+            QueryPerformanceCounter(&segmentStartQpc);
+            paceBaseQpc = segmentStartQpc;
+            paceStep = 0;
+            wasPaused = false;
+        }
+
+        const bool frameReady = wgc.AcquireLatestFrame(frameInfo);
+        if (!frameReady && frameInfo.windowClosed) {
+            autoStoppedByWindowClose = true;
+            break;
+        }
+
+        if (frameReady) {
+            LARGE_INTEGER frameQpc{};
+            QueryPerformanceCounter(&frameQpc);
+            if (encodedFrames == 0) {
+                // Start the video timeline exactly at the first delivered frame
+                segmentStartQpc = frameQpc;
+                paceBaseQpc = frameQpc;
                 paceStep = 0;
-                wasPaused = false;
+                accumActiveQpc = 0;
             }
+            LONGLONG activeQpc = accumActiveQpc + std::max<LONGLONG>(0, frameQpc.QuadPart - segmentStartQpc.QuadPart);
+            LONGLONG pts100ns = (encodedFrames == 0) ? 0 : QpcTicksTo100ns(activeQpc, qpcFreq.QuadPart);
+            const bool newContent = frameInfo.hasNewFrame || contentDirty;
 
-            bool frameReady = false;
-            if (havePendingFirstFrame) {
-                // Immediately encode the first frame we already acquired above without waiting an extra tick
-                frameReady = true;
-                havePendingFirstFrame = false;
-                QueryPerformanceCounter(&segmentStartQpc);
-                paceBaseQpc = segmentStartQpc;
-            } else {
-                frameReady = wgc.AcquireLatestFrame(frameInfo);
-                if (!frameReady && frameInfo.windowClosed) {
-                    autoStoppedByWindowClose = true;
-                    break;
-                }
-            }
+            // When the pacer is catching up after a slow iteration, don't emit near-zero-duration duplicate
+            // frames of unchanged content; they cost encoder time and add nothing visually.
+            const bool redundantDuplicate = !newContent && lastPts100ns >= 0 &&
+                                            (pts100ns - lastPts100ns) < frameDuration100ns / 2;
 
-            if (frameReady) {
-                LARGE_INTEGER frameQpc{};
-                QueryPerformanceCounter(&frameQpc);
-                LONGLONG activeQpc = accumActiveQpc + std::max<LONGLONG>(0, frameQpc.QuadPart - segmentStartQpc.QuadPart);
-                LONGLONG pts100ns = (encodedFrames == 0) ? 0 : QpcTicksTo100ns(activeQpc, qpcFreq.QuadPart);
+            if (!redundantDuplicate) {
                 if (lastPts100ns >= 0 && pts100ns <= lastPts100ns) {
                     pts100ns = lastPts100ns + 10000; // >= 1ms strictly monotonic PTS
                 }
 
                 if (encoder.WriteFrame(frameInfo.texture, frameInfo.texWidth, frameInfo.texHeight,
-                                       frameInfo.sourceCrop, frameInfo.hasNewFrame, pts100ns, frameDuration100ns)) {
+                                       frameInfo.sourceCrop, newContent, pts100ns, frameDuration100ns)) {
                     lastPts100ns = pts100ns;
                     ++encodedFrames;
+                    contentDirty = false;
                     InterlockedExchange64(&st->elapsedMs, QpcTicksToMs(activeQpc, qpcFreq.QuadPart));
                 } else {
                     writeFailed = true;
                     break;
                 }
             }
+        }
 
-            // Exact rational frame pacing (zero fractional tick truncation drift)
-            ++paceStep;
-            LONGLONG nextDueTicks = paceBaseQpc.QuadPart +
-                static_cast<LONGLONG>((paceStep * static_cast<uint64_t>(qpcFreq.QuadPart)) / static_cast<uint64_t>(fps));
-            LARGE_INTEGER nowQpc{};
-            QueryPerformanceCounter(&nowQpc);
-            LONGLONG remainTicks = nextDueTicks - nowQpc.QuadPart;
+        // Exact rational frame pacing (zero fractional tick truncation drift)
+        ++paceStep;
+        LONGLONG nextDueTicks = paceBaseQpc.QuadPart +
+            static_cast<LONGLONG>((paceStep * static_cast<uint64_t>(qpcFreq.QuadPart)) / static_cast<uint64_t>(fps));
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        LONGLONG remainTicks = nextDueTicks - nowQpc.QuadPart;
 
-            if (remainTicks <= 0) {
-                if (-remainTicks > twoFramesTicks) {
-                    // Only re-anchor sleep pacer, NEVER accumActiveQpc (keeps PTS true wall-clock!)
-                    paceBaseQpc = nowQpc;
-                    paceStep = 0;
-                }
-                continue;
+        if (remainTicks <= 0) {
+            if (-remainTicks > twoFramesTicks) {
+                // Only re-anchor sleep pacer, NEVER accumActiveQpc (keeps PTS true wall-clock!)
+                paceBaseQpc = nowQpc;
+                paceStep = 0;
             }
+            continue;
+        }
 
-            if (hTimer) {
-                LARGE_INTEGER due100ns{};
-                due100ns.QuadPart = -QpcTicksTo100ns(remainTicks, qpcFreq.QuadPart);
-                if (due100ns.QuadPart < -500) {
-                    SetWaitableTimer(hTimer, &due100ns, 0, nullptr, nullptr, FALSE);
-                    HANDLE waitHandles[2] = { st->stopEvent, hTimer };
-                    if (WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE) == WAIT_OBJECT_0) {
-                        break;
-                    }
+        if (hTimer) {
+            LARGE_INTEGER due100ns{};
+            due100ns.QuadPart = -QpcTicksTo100ns(remainTicks, qpcFreq.QuadPart);
+            if (due100ns.QuadPart < -500) {
+                SetWaitableTimer(hTimer, &due100ns, 0, nullptr, nullptr, FALSE);
+                HANDLE waitHandles[2] = { st->stopEvent, hTimer };
+                if (WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                    break;
                 }
-            } else {
-                DWORD ms = static_cast<DWORD>(QpcTicksToMs(remainTicks, qpcFreq.QuadPart));
-                if (ms > 0 && WaitForSingleObject(st->stopEvent, ms) == WAIT_OBJECT_0) break;
             }
+        } else {
+            DWORD ms = static_cast<DWORD>(QpcTicksToMs(remainTicks, qpcFreq.QuadPart));
+            if (ms > 0 && WaitForSingleObject(st->stopEvent, ms) == WAIT_OBJECT_0) break;
         }
     }
 
@@ -485,6 +491,11 @@ void RecordSession::RunWorker(const std::shared_ptr<WorkerState>& st) {
 
     bool hwAccel = encoder.IsHardwareAccelerated();
     bool finOk = (encodedFrames > 0) && encoder.Finalize();
+    if (!finOk) {
+        // Release the SinkWriter (and its file handle) BEFORE deleting, otherwise DeleteFileW fails with a
+        // sharing violation and an empty / unplayable MP4 is left behind when no frame was recorded.
+        encoder.Abort();
+    }
     wgc.Stop();
 
     if (!finOk) {

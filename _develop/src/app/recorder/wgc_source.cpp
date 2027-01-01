@@ -77,7 +77,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown ||
+        if (riid == IID_IUnknown || riid == __uuidof(IAgileObject) ||
             riid == __uuidof(ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>)) {
             *ppv = static_cast<ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>*>(this);
             AddRef();

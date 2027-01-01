@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct IMFSinkWriter;
 struct IMFDXGIDeviceManager;
@@ -92,6 +93,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> bgraStaging_;
     int bgraStagingW_ = 0;
     int bgraStagingH_ = 0;
+
+    // CPU fallback nearest-neighbour column map (byte offsets), rebuilt only when crop/dest width changes
+    std::vector<int> cpuXMap_;
+    int cpuXMapSrcW_ = 0;
+    int cpuXMapDstW_ = 0;
 
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     Microsoft::WRL::ComPtr<IMFSinkWriter> sinkWriter_;

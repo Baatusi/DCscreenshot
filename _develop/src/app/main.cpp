@@ -420,7 +420,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             g_app.overlay.Cancel();
-            g_app.recorder.CompleteStopAndJoin(5000);
+            // Long recordings need time to flush the encoder and write the MP4 index (moov); the process
+            // exits right after this, so an early timeout would leave an unplayable file.
+            g_app.recorder.CompleteStopAndJoin(15000);
             g_app.settings.Close();
             dc::UnregisterAppHotkeys(hwnd);
             dc::UnregisterRecordHotkeys(hwnd);
