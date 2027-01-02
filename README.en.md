@@ -2,7 +2,9 @@
 
 # DCscreenshot
 
-**Minimalist, Zero-Dependency, Native High-DPI Screenshot & Silent Screen Recording Tool for Windows**
+**A quiet little screenshot and screen recorder that lives in your Windows tray**
+
+Single file · Zero dependencies · Native high-DPI
 
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md)
 
@@ -17,62 +19,68 @@
 
 ## Overview
 
-`DCscreenshot` is an ultra-lightweight native Windows screenshot and silent MP4 screen recording utility inspired by WeChat Screenshot's effortless ergonomics—without needing WeChat or FFmpeg. Compiled as a single standalone `.exe` (~**385 KB**) with zero runtime dependencies and ~**1.5 MB** idle tray memory footprint.
+WeChat's screenshot tool has a feel that's hard to give up — but keeping a chat client open just to grab a screen region never felt right. DCscreenshot brings that same feel to a standalone tool.
 
-## Key Features
+It's a single `.exe` of about **385 KB**. No FFmpeg, Python, .NET, or VC++ Redistributable: copy it to any Windows 10/11 machine and double-click. It sits in the system tray at around **1.5 MB** of memory and 0% CPU, and only really wakes up when you press the hotkey.
 
-- **Zero External Dependencies**: Written in native C++17 (Win32 + GDI+ + DWM + on-demand dynamic loading of DXGI / WGC / Media Foundation) with static CRT linking (`/MT`). Drop the single `.exe` onto any Windows 10/11 PC and run immediately—no FFmpeg, Python, .NET, or VC++ Redistributable required. After recording finishes, GPU and encoder resources are released and idle RAM returns to ~1.6 MB.
-- **Ultra-Lightweight System Tray App**: Single-instance design that stays silently in the system tray (~1.5 MB idle RAM, 0% CPU). Toggle launch-at-startup directly in Settings without administrator privileges.
-- **Native Physical Resolution & High-DPI Support**: Built with `Per-Monitor V2 DPI Awareness` for crisp scaling across `100% / 125% / 150% / 175% / 200%` and mixed-DPI multi-monitor setups, capturing true native pixels.
-- **Hybrid Smart Window & Component Detection (Screenshot)**:
-  - Hover the **upper header area (title bar / tabs / address bar / toolbar) or outer frame** → highlights the **entire application window** (using `DWMWA_EXTENDED_FRAME_BOUNDS` to strip invisible drop-shadow borders).
-  - Move into the **lower content body** → automatically detects **inner sub-components/panels** via Win32 child HWNDs plus an on-demand asynchronous Windows UI Automation scanner (supporting File Explorer, Chrome/Edge, Electron, and WinUI apps; torn down immediately after capture for zero idle overhead).
-  - Use the **mouse wheel** or `Tab` while hovering to step cleanly between whole-window and sub-component levels.
-- **Native GPU Silent MP4 Screen Recording**:
-  - Press `Ctrl + Alt + R` (customizable) to select either a **whole application window** (follows window movement and auto-saves if closed) or a **free custom region**.
-  - Powered by native Windows `Windows.Graphics.Capture` (GPU capture) + `D3D11 VideoProcessor` (GPU `BGRA→NV12` BT.709 conversion) + `Media Foundation` hardware H.264 encoding (with automatic software H.264 fallback), configurable `30 / 60 FPS`, optional cursor capture, and zero-conversion static-frame reuse.
-  - Displays a click-through **4-strip border** and draggable **dark floating HUD pill** (timer, Pause/Resume, Stop), all protected via `WDA_EXCLUDEFROMCAPTURE` so neither HUD, border, nor mid-recording screenshot overlays ever leak into the video.
-  - Automatically saves `Record_YYYYMMDD_HHMMSS.mp4` and copies the file path to the Windows clipboard via `CF_HDROP` for instant `Ctrl + V` sending in chat apps and File Explorer.
-- **Precision Adjustment, Magnifier & Minimalist Brush (Screenshot)**:
-  - Click a highlighted region or drag freely to enter adjustment mode with 8-way resize handles and dragging.
-  - Real-time pixel dimension pill and nearest-neighbor pixel magnifier loupe (press `C` while hovering to copy the center pixel `#RRGGBB` hex color).
-  - Minimalist freehand brush annotation (6 colors, 3 stroke weights, `Ctrl+Z` undo).
-- **Auto-Save + Instant Clipboard Paste**: Saves native 24-bit lossless `PNG` by default (or high-quality `JPG` via Settings) to the relative `.\screenshot\` folder while writing a universal `CF_DIB` bitmap to the clipboard; silent MP4 recordings save to the same folder and copy as `CF_HDROP`.
-- **Customizable Dual Hotkeys & Optional HDR Tone-Mapping**: Screenshot defaults to `Ctrl + Alt + +` (main `=/+` and numpad `+`), recording defaults to `Ctrl + Alt + R`—both freely customizable and swappable in Settings. Includes an optional on-demand DXGI HDR screen color corrector to prevent washed-out captures on Windows HDR displays.
-- **Native Single-File Installer & Uninstaller**: Includes a pure C++ LZMS-compressed setup wizard (`DCscreenshotSetup.exe`, ~**372 KB**) supporting custom install directory selection, Desktop/Start Menu shortcuts, and clean uninstallation from Windows Settings → Apps (prompting whether to keep saved files).
+## Features
+
+### Screenshots
+
+- **Understands window structure**: Hover over the top of a window (title bar, tabs, address bar, toolbar) or its edges and the whole window is selected, with the invisible drop shadow trimmed via `DWMWA_EXTENDED_FRAME_BOUNDS`. Move into the content area below and it picks out individual panels and controls instead, combining Win32 child windows with an on-demand, asynchronous UI Automation scan. That covers File Explorer, browsers, Electron, and WinUI apps, and the scanner is torn down as soon as the capture is done. Scroll the mouse wheel or press `Tab` while hovering to move between window and component levels.
+- **Refine and pick colors**: Once a region is selected, resize or move it with eight handles. A live badge shows the size in physical pixels, and a pixel magnifier follows the cursor — press `C` while hovering to copy the center pixel as `#RRGGBB`.
+- **A brush, and nothing more**: 6 colors, 3 stroke widths, `Ctrl + Z` to undo.
+
+### Recording
+
+- **Silent MP4, GPU end to end**: `Windows.Graphics.Capture` grabs the frames, `D3D11 VideoProcessor` converts `BGRA → NV12` (BT.709) on the GPU, and Media Foundation encodes H.264 in hardware, falling back to software when no hardware encoder is available. Choose 30 or 60 FPS and whether to show the cursor; when the screen is static, the previous frame is reused instead of being converted again.
+- **A window, or any region**: Window recording follows the window as it moves and saves automatically when it closes. Or just drag out a region.
+- **Controls that stay out of the shot**: While recording, all you see is a thin four-sided border and a small, draggable dark timer pill (pause / resume / stop). Both — along with any screenshot overlay you open mid-recording — are kept out of the video with `WDA_EXCLUDEFROMCAPTURE`.
+
+### Everywhere
+
+- **Saved, and already on your clipboard**: Screenshots are saved as lossless 24-bit PNG (or high-quality JPG, in Settings) to a `.\screenshot\` folder next to the app, and copied to the clipboard as `CF_DIB`. Recordings are saved as `Record_YYYYMMDD_HHMMSS.mp4` and copied as a file via `CF_HDROP`, so a single `Ctrl + V` sends them in WeChat, QQ, Feishu, or File Explorer.
+- **True native pixels**: Per-Monitor V2 DPI awareness keeps captures sharp and correctly aligned at every scale from 100% to 200%, including mixed-DPI multi-monitor setups.
+- **No washed-out HDR**: Optional DXGI HDR tone mapping keeps captures from looking blown out when Windows HDR is on.
+- **Two hotkeys, both yours**: Screenshot defaults to `Ctrl + Alt + +` (main-row `=/+` or numpad `+`), recording to `Ctrl + Alt + R`. Rebind or swap either in Settings.
+- **Light, and tidy after itself**: Pure C++17 (Win32 + GDI+ + DWM, with DXGI, WGC, and Media Foundation loaded only when needed), statically linked with `/MT`. It runs as a single instance, and after a recording it releases GPU and encoder resources and drops back to about 1.6 MB. Launch-at-startup is a toggle in Settings — no administrator rights required.
+- **A proper installer, too**: An optional single-file setup wizard written in C++ and compressed with LZMS (about **372 KB**). It lets you choose the install folder, creates Desktop and Start Menu shortcuts, and registers a standard uninstaller under Settings → Apps, which asks whether to keep your saved files.
 
 ## Controls & Shortcuts
 
-| Action | Behavior |
+| Input | What it does |
 | --- | --- |
-| `Ctrl + Alt + +` (customizable) | Trigger screenshot capture (both main `=/+` and numpad `+` supported by default) |
-| `Ctrl + Alt + R` (customizable) | Trigger silent recording selection; press again while recording to stop & save MP4 |
-| Hover + Left-click | Select highlighted window/component (Screenshot) or whole window (Record) |
-| Left-click & Drag | Freely draw a custom selection region (clamped to a single monitor in Record mode) |
-| `Mouse Wheel` / `Tab` (Screenshot hover) | Switch between whole-window and nested sub-component levels |
-| `C` (Screenshot hover) | Copy center pixel `#RRGGBB` color to clipboard |
-| `B` / Brush icon (Screenshot adjust) | Toggle brush annotation (6 colors, 3 widths, `Ctrl + Z` undo) |
-| `Enter` / Double-click / Confirm button | Confirm screenshot (save + clipboard) or start silent MP4 recording |
-| `Esc` / Right-click | Reset selection or cancel overlay |
+| `Ctrl + Alt + +` (customizable) | Start a screenshot (main-row `=/+` and numpad `+` both work by default) |
+| `Ctrl + Alt + R` (customizable) | Start selecting a recording area; press again while recording to stop and save |
+| Hover, then click | Screenshot: select the window or component. Recording: select the whole window (moving or resizing the frame switches to region recording) |
+| Click and drag | Draw any region (recording regions are kept within a single monitor) |
+| Mouse wheel / `Tab` while hovering (screenshot) | Move between window and component levels |
+| `C` while hovering (screenshot) | Copy the center pixel as `#RRGGBB` |
+| `B` / brush icon after selecting (screenshot) | Toggle brush annotation |
+| `Enter` / double-click / confirm button | Finish the screenshot (save + copy), or start recording |
+| `Esc` / right-click | Go back and reselect, or exit |
 
 ## Getting Started
 
-### Option 1: Prebuilt Binaries (Recommended)
-Download from the **Releases** page:
-- `DCscreenshot.exe`: Standalone portable executable—double-click and run.
-- `DCscreenshotSetup.exe`: Native installer with custom install path and Windows uninstaller registration.
+### Download (recommended)
 
-### Option 2: Build from Source
+Grab a build from the **Releases** page:
 
-Requirements: Windows 10 (1903+) / 11 with Visual Studio ("Desktop development with C++" workload).
+- `DCscreenshot.exe` — portable, just double-click;
+- `DCscreenshotSetup.exe` — installer with a custom install path and a system uninstaller.
+
+### Build from source
+
+You'll need Windows 10 (1903+) / 11 and Visual Studio with the "Desktop development with C++" workload.
 
 ```bat
 _develop\build.bat
 ```
 
-The build script uses relative paths exclusively and auto-discovers MSVC via `vswhere.exe`, outputting both executables to the repository root:
-- `DCscreenshot.exe`
-- `DCscreenshotSetup.exe`
+The script uses relative paths only and finds MSVC through `vswhere.exe`. When it's done, the repository root contains:
+
+- `DCscreenshot.exe` (portable)
+- `DCscreenshotSetup.exe` (installer)
 
 ## Project Structure
 
@@ -84,17 +92,17 @@ DCscreenshot/
 ├── README.ja.md            # Japanese README
 ├── .gitignore
 └── _develop/
-    ├── build.bat           # One-click relative-path build script
-    ├── CMakeLists.txt      # CMake configuration (MSVC /MT static link)
-    ├── resources/          # Multi-size icon, PerMonitorV2 manifest, Win32 .rc files
-    ├── tools/              # Vector multi-resolution .ico generator & LZMS packer
+    ├── build.bat           # One-step build script (relative paths only)
+    ├── CMakeLists.txt      # CMake configuration (MSVC, /MT static link)
+    ├── resources/          # Icon, PerMonitorV2 manifest, Win32 .rc files
+    ├── tools/              # Multi-resolution .ico generator and LZMS packer
     └── src/
         ├── common/         # Per-Monitor V2 DPI and relative-path helpers
-        ├── app/            # Tray, config, hotkey, capture/HDR, window & UIA detection, overlay, settings UI
-        │   └── recorder/   # Native WGC source, Media Foundation H.264 encoder, click-through HUD & session
-        └── installer/      # Native installer wizard & system uninstaller
+        ├── app/            # Tray, config, hotkeys, capture & HDR, window & UIA detection, overlay, settings UI
+        │   └── recorder/   # WGC source, Media Foundation H.264 encoder, capture-excluded HUD, session
+        └── installer/      # Setup wizard and system uninstaller
 ```
 
 ## License
 
-This project is licensed under the **[MIT + No Capture License (MITNC-1.1)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See [LICENSE](LICENSE) for full terms.
+Released under the **[MIT + No Capture License (MITNC-1.1)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See [LICENSE](LICENSE) for the full terms.
