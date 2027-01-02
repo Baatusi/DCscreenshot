@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DCscreenshot VERSION 1.2.0 LANGUAGES CXX RC)
+project(DCscreenshot VERSION 1.2.1 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
