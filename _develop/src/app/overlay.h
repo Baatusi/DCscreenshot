@@ -39,9 +39,11 @@ public:
     ~CaptureOverlay();
 
     bool Start(HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-               OverlayFinishFn onFinish, void* finishCtx);
+               OverlayFinishFn onFinish, void* finishCtx,
+               bool excludeFromCapture = false);
     bool StartForRecord(HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-                        RecordSelectFinishFn onFinish, void* finishCtx);
+                        RecordSelectFinishFn onFinish, void* finishCtx,
+                        bool excludeFromCapture = false);
     void Cancel();
     bool IsActive() const { return hwnd_ != nullptr && IsWindow(hwnd_); }
     bool IsRecordSelectMode() const { return hwnd_ != nullptr && IsWindow(hwnd_) && mode_ == OverlayMode::RecordSelect; }
@@ -96,7 +98,8 @@ private:
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool StartInternal(OverlayMode mode, HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-                       OverlayFinishFn onShotFinish, RecordSelectFinishFn onRecFinish, void* finishCtx);
+                       OverlayFinishFn onShotFinish, RecordSelectFinishFn onRecFinish, void* finishCtx,
+                       bool excludeFromCapture);
     void Cleanup();
     void ConfirmAndExport();
     void UpdateToolbarLayout();
@@ -112,13 +115,14 @@ private:
 
     // Dirty-rectangle invalidation helpers (P1)
     RECT CurrentActiveRect() const;
+    SIZE MeasureBadgeBox(const std::wstring& text, UINT dpi) const;
     RECT ComputeBadgeRect(const RECT& activeRect) const;
     RECT ComputeMagnifierRect(POINT pt) const;
     RECT ComputeBrushCursorRect(POINT pt) const;
     void InvalidateRectClamped(const RECT& r, int inflatePx = 0);
+    void InvalidateBorderStrips(const RECT& r, int pad);
     void InvalidateActiveRectDiff(const RECT& oldR, const RECT& newR, int borderPad);
     void InvalidateDirtyOverlay(bool forceToolbar = false);
-    void SnapshotPaintedRegions();
 
     // Stroke raster cache helpers (P7)
     void InvalidateStrokeCache();
@@ -127,11 +131,12 @@ private:
     static void DrawStrokeOnGraphics(Gdiplus::Graphics& g, const BrushStroke& s);
 
     void OnPaint();
+    void RenderDirtyRegion(const RECT& dirty);
     void FillBackbufferDirty(const RECT& dirty, const RECT& activeRect);
     void PaintStrokes(Gdiplus::Graphics& g, const RECT& activeRect, const RECT& dirty);
     void PaintSelectionChrome(Gdiplus::Graphics& g, const RECT& r, bool showHandles, UINT dpi);
     void PaintDimensionBadge(Gdiplus::Graphics& g, const RECT& r, const RECT& badgeRect, UINT dpi);
-    void PaintMagnifier(Gdiplus::Graphics& g, POINT pt, const RECT& magRect, UINT dpi);
+    void PaintMagnifier(Gdiplus::Graphics& g, POINT pt, const RECT& magRect, const RECT& dirtyClip, UINT dpi);
     void PaintToolbar(Gdiplus::Graphics& g, UINT dpi);
     void PaintBrushCursorPreview(Gdiplus::Graphics& g, POINT pt, UINT dpi);
 
@@ -209,13 +214,20 @@ private:
     std::vector<ToolButton> toolButtons_;
     ToolAction hoverAction_ = ToolAction::None;
 
-    // Previous painted bounding rects for exact dirty-rectangle invalidation (P1)
+    // Previous invalidated/committed bounding rects for invariant-locked dirty-rect invalidation (P1)
     RECT prevActiveRect_{};
+    bool prevShowHandles_ = false;
     RECT prevBadgeRect_{};
+    std::wstring prevBadgeText_;
     RECT prevMagRect_{};
     RECT prevMainBarRect_{};
     RECT prevSubBarRect_{};
     RECT prevBrushCursorRect_{};
+    bool initialFullPaintDone_ = false;
+
+    mutable std::wstring cachedBadgeMeasureText_;
+    mutable UINT cachedBadgeMeasureDpi_ = 0;
+    mutable SIZE cachedBadgeMeasureSize_{};
 
     // Transient feedback text (e.g. pressing C to copy hex color)
     std::wstring flashText_;

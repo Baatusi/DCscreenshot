@@ -137,7 +137,8 @@ void StartCaptureNow() {
     KillTimer(g_app.hostHwnd, kTimerDelayedRecord);
     if (g_app.overlay.IsActive()) return;
     if (!EnsureGdiplusStarted()) return;
-    g_app.overlay.Start(g_app.hInst, g_app.hostHwnd, g_app.cfg, OnOverlayFinished, nullptr);
+    g_app.overlay.Start(g_app.hInst, g_app.hostHwnd, g_app.cfg, OnOverlayFinished, nullptr,
+                        g_app.recorder.IsRecording());
 }
 
 void StartRecordSelectNow() {
@@ -153,7 +154,8 @@ void StartRecordSelectNow() {
     }
     if (g_app.overlay.IsActive()) return;
     if (!EnsureGdiplusStarted()) return;
-    g_app.overlay.StartForRecord(g_app.hInst, g_app.hostHwnd, g_app.cfg, OnRecordSelectFinished, nullptr);
+    g_app.overlay.StartForRecord(g_app.hInst, g_app.hostHwnd, g_app.cfg, OnRecordSelectFinished, nullptr,
+                                 false);
 }
 
 void TriggerCapture(bool hideSettingsFirst) {
@@ -208,6 +210,7 @@ void OnOpenSaveFolderCallback(void*) {
 }
 
 bool OnApplySettingsCallback(void*, const dc::SettingsPatch& patch, std::wstring& outMsg) {
+    g_app.hotkeyPaused = false;
     // BUG-09: Unregister BOTH screenshot and record hotkeys first so swapping them never self-collides!
     dc::UnregisterAppHotkeys(g_app.hostHwnd);
     dc::UnregisterRecordHotkeys(g_app.hostHwnd);
@@ -446,12 +449,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     const bool isQuitCmd   = HasCommandFlag(lpCmdLine, L"--quit");
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    const DWORD mutexErr = GetLastError();
+    if (mutexErr == ERROR_ALREADY_EXISTS || mutexErr == ERROR_ACCESS_DENIED) {
         HWND existing = FindWindowW(kHostClassName, nullptr);
         if (existing) {
             PostMessageW(existing, isQuitCmd ? WM_APP_QUIT : WM_APP_SHOW_SETTINGS, 0, 0);
         }
-        CloseHandle(hMutex);
+        if (hMutex) CloseHandle(hMutex);
         return 0;
     }
     if (isQuitCmd) {

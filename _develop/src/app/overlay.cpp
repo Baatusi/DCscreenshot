@@ -97,17 +97,22 @@ CaptureOverlay::~CaptureOverlay() {
 }
 
 bool CaptureOverlay::Start(HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-                           OverlayFinishFn onFinish, void* finishCtx) {
-    return StartInternal(OverlayMode::Screenshot, hInst, ownerHwnd, cfg, onFinish, nullptr, finishCtx);
+                           OverlayFinishFn onFinish, void* finishCtx,
+                           bool excludeFromCapture) {
+    return StartInternal(OverlayMode::Screenshot, hInst, ownerHwnd, cfg, onFinish, nullptr, finishCtx,
+                         excludeFromCapture);
 }
 
 bool CaptureOverlay::StartForRecord(HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-                                    RecordSelectFinishFn onFinish, void* finishCtx) {
-    return StartInternal(OverlayMode::RecordSelect, hInst, ownerHwnd, cfg, nullptr, onFinish, finishCtx);
+                                    RecordSelectFinishFn onFinish, void* finishCtx,
+                                    bool excludeFromCapture) {
+    return StartInternal(OverlayMode::RecordSelect, hInst, ownerHwnd, cfg, nullptr, onFinish, finishCtx,
+                         excludeFromCapture);
 }
 
 bool CaptureOverlay::StartInternal(OverlayMode mode, HINSTANCE hInst, HWND ownerHwnd, const AppConfig& cfg,
-                                   OverlayFinishFn onShotFinish, RecordSelectFinishFn onRecFinish, void* finishCtx) {
+                                   OverlayFinishFn onShotFinish, RecordSelectFinishFn onRecFinish, void* finishCtx,
+                                   bool excludeFromCapture) {
     if (IsActive()) return false;
 
     mode_ = mode;
@@ -134,11 +139,17 @@ bool CaptureOverlay::StartInternal(OverlayMode mode, HINSTANCE hInst, HWND owner
     flashText_.clear();
     flashUntilTick_ = 0;
     prevActiveRect_ = RECT{};
+    prevShowHandles_ = false;
     prevBadgeRect_ = RECT{};
+    prevBadgeText_.clear();
     prevMagRect_ = RECT{};
     prevMainBarRect_ = RECT{};
     prevSubBarRect_ = RECT{};
     prevBrushCursorRect_ = RECT{};
+    initialFullPaintDone_ = false;
+    cachedBadgeMeasureText_.clear();
+    cachedBadgeMeasureDpi_ = 0;
+    cachedBadgeMeasureSize_ = SIZE{};
 
     // Capture screen BEFORE creating overlay
     if (!CaptureVirtualScreen(cfg_.hdrToneMapping, screen_)) {
@@ -207,20 +218,25 @@ bool CaptureOverlay::StartInternal(OverlayMode mode, HINSTANCE hInst, HWND owner
     // Initialize cursor & hover window rect immediately
     POINT screenPt{};
     GetCursorPos(&screenPt);
-    cursorLocal_ = POINT{ screenPt.x - screen_.originX, screenPt.y - screen_.originY };
+    cursorLocal_ = POINT{
+        std::clamp<LONG>(screenPt.x - screen_.originX, 0, std::max(0, screen_.width - 1)),
+        std::clamp<LONG>(screenPt.y - screen_.originY, 0, std::max(0, screen_.height - 1))
+    };
     state_ = State::Hovering;
     hoverWindowId_ = -2;
     hoverLevel_ = 0;
     hoverLevelCount_ = 1;
     hoverManualOverride_ = false;
-    UpdateHoverTarget(cursorLocal_, true, false);
     selRect_ = RECT{};
+    UpdateHoverTarget(cursorLocal_, true, false);
 
+    // Create popup hidden first so DWM never composites an uninitialized surface or rebuilds
+    // a visible redirection bitmap mid-frame when display affinity is configured.
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kOverlayClassName,
         L"DCscreenshot Overlay",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         screen_.originX, screen_.originY,
         screen_.width, screen_.height,
         nullptr, nullptr, hInst_, this);
@@ -230,9 +246,11 @@ bool CaptureOverlay::StartInternal(OverlayMode mode, HINSTANCE hInst, HWND owner
         return false;
     }
 
-    // BUG-12: Exclude overlay window from screen capture so taking a screenshot during
-    // a live monitor/region recording never captures the dimmed overlay UI into the MP4.
-    SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    // BUG-12: Only enable WDA_EXCLUDEFROMCAPTURE when an active MP4 recording is running, and apply
+    // it BEFORE showing the window so normal screenshots incur zero DWM protected-surface churn.
+    if (excludeFromCapture) {
+        SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    }
 
     if (mode_ == OverlayMode::Screenshot && cfg_.deepComponentDetect) {
         uiaScanner_.Start(hwnd_, WM_APP_UIA_RESULT, screen_.originX, screen_.originY);
@@ -241,9 +259,12 @@ bool CaptureOverlay::StartInternal(OverlayMode mode, HINSTANCE hInst, HWND owner
 
     SetWindowPos(hwnd_, HWND_TOPMOST, screen_.originX, screen_.originY,
                  screen_.width, screen_.height, SWP_SHOWWINDOW);
+    if (!initialFullPaintDone_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        UpdateWindow(hwnd_);
+    }
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
-    InvalidateRect(hwnd_, nullptr, FALSE);
     return true;
 }
 
@@ -467,10 +488,14 @@ LRESULT CaptureOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 KillTimer(hwnd, kTimerFlashExpire);
                 flashText_.clear();
                 flashUntilTick_ = 0;
-                InvalidateRectClamped(prevMagRect_, 2);
+                InvalidateRectClamped(prevMagRect_, 4);
+                InvalidateDirtyOverlay(false);
                 return 0;
             }
             break;
+        case WM_DISPLAYCHANGE:
+            Cancel();
+            return 0;
         case WM_KEYDOWN:
             OnKeyDown(wParam);
             return 0;
@@ -539,7 +564,36 @@ float CaptureOverlay::CurrentBrushWidthPx(UINT dpi) const {
 }
 
 RECT CaptureOverlay::CurrentActiveRect() const {
-    return (state_ == State::Hovering) ? hoverRect_ : selRect_;
+    if (state_ == State::Hovering || (state_ == State::DraggingNew && !movedEnoughForDrag_)) {
+        return hoverRect_;
+    }
+    return selRect_;
+}
+
+SIZE CaptureOverlay::MeasureBadgeBox(const std::wstring& text, UINT dpi) const {
+    if (text == cachedBadgeMeasureText_ && dpi == cachedBadgeMeasureDpi_ &&
+        cachedBadgeMeasureSize_.cx > 0 && cachedBadgeMeasureSize_.cy > 0) {
+        return cachedBadgeMeasureSize_;
+    }
+
+    int bw = ScalePx(76, dpi);
+    int bh = ScalePx(26, dpi);
+    if (backDC_ && !text.empty()) {
+        Gdiplus::Graphics g(backDC_);
+        const auto& fonts = const_cast<CaptureOverlay*>(this)->GetFontsForDpi(dpi);
+        Gdiplus::RectF textBox{};
+        if (g.MeasureString(text.c_str(), -1, fonts.badgeFont.get(), Gdiplus::PointF(0.0f, 0.0f), &textBox) == Gdiplus::Ok) {
+            float padX = ScaleF(8.0f, dpi);
+            float padY = ScaleF(4.0f, dpi);
+            bw = static_cast<int>(std::ceil(textBox.Width + padX * 2.0f)) + 2;
+            bh = static_cast<int>(std::ceil(textBox.Height + padY * 2.0f)) + 2;
+        }
+    }
+
+    cachedBadgeMeasureText_ = text;
+    cachedBadgeMeasureDpi_ = dpi;
+    cachedBadgeMeasureSize_ = SIZE{ bw, bh };
+    return cachedBadgeMeasureSize_;
 }
 
 RECT CaptureOverlay::ComputeBadgeRect(const RECT& r) const {
@@ -549,11 +603,9 @@ RECT CaptureOverlay::ComputeBadgeRect(const RECT& r) const {
 
     UINT dpi = GetDpiAtLocal(POINT{ r.left, r.top });
     std::wstring text = FormatBadgeText(r);
-    int padX = ScalePx(8, dpi);
-    int padY = ScalePx(4, dpi);
-    int extraWide = (mode_ == OverlayMode::RecordSelect) ? ScalePx(68, dpi) : 0;
-    int estW = std::max(ScalePx(62, dpi), static_cast<int>(text.size()) * ScalePx(8, dpi) + padX * 2 + ScalePx(10, dpi) + extraWide);
-    int estH = ScalePx(15, dpi) + padY * 2;
+    SIZE box = MeasureBadgeBox(text, dpi);
+    int estW = box.cx;
+    int estH = box.cy;
     int gap  = ScalePx(6, dpi);
 
     RECT mon = GetMonitorRectLocal(POINT{ r.left, r.top });
@@ -614,6 +666,14 @@ void CaptureOverlay::InvalidateRectClamped(const RECT& r, int inflatePx) {
     }
 }
 
+void CaptureOverlay::InvalidateBorderStrips(const RECT& r, int pad) {
+    if (!IsRectNonEmpty(r)) return;
+    InvalidateRectClamped(RECT{ r.left - pad, r.top - pad, r.right + pad, r.top + pad });
+    InvalidateRectClamped(RECT{ r.left - pad, r.bottom - pad, r.right + pad, r.bottom + pad });
+    InvalidateRectClamped(RECT{ r.left - pad, r.top - pad, r.left + pad, r.bottom + pad });
+    InvalidateRectClamped(RECT{ r.right - pad, r.top - pad, r.right + pad, r.bottom + pad });
+}
+
 void CaptureOverlay::InvalidateActiveRectDiff(const RECT& oldR, const RECT& newR, int pad) {
     if (EqualRect(&oldR, &newR)) return;
 
@@ -637,14 +697,8 @@ void CaptureOverlay::InvalidateActiveRectDiff(const RECT& oldR, const RECT& newR
     }
 
     // Invalidate old border + handle strips
-    auto invalBorder = [&](const RECT& r) {
-        InvalidateRectClamped(RECT{ r.left - pad, r.top - pad, r.right + pad, r.top + pad });
-        InvalidateRectClamped(RECT{ r.left - pad, r.bottom - pad, r.right + pad, r.bottom + pad });
-        InvalidateRectClamped(RECT{ r.left - pad, r.top - pad, r.left + pad, r.bottom + pad });
-        InvalidateRectClamped(RECT{ r.right - pad, r.top - pad, r.right + pad, r.bottom + pad });
-    };
-    invalBorder(oldR);
-    invalBorder(newR);
+    InvalidateBorderStrips(oldR, pad);
+    InvalidateBorderStrips(newR, pad);
 
     // Invalidate symmetric-difference strips (bright <-> dim transitions)
     RECT inter{
@@ -666,51 +720,65 @@ void CaptureOverlay::InvalidateActiveRectDiff(const RECT& oldR, const RECT& newR
 void CaptureOverlay::InvalidateDirtyOverlay(bool forceToolbar) {
     if (!hwnd_) return;
 
-    RECT curActive = CurrentActiveRect();
-    UINT selDpi = IsRectNonEmpty(curActive) ? GetDpiAtLocal(POINT{ curActive.left, curActive.top }) : GetDpiAtLocal(cursorLocal_);
-    int borderPad = ScalePx(8, selDpi);
+    const RECT curActive = CurrentActiveRect();
+    const bool curShowHandles =
+        (state_ == State::Selected || state_ == State::Moving || state_ == State::Resizing) && !brushMode_;
 
-    InvalidateActiveRectDiff(prevActiveRect_, curActive, borderPad);
+    const UINT oldDpi = IsRectNonEmpty(prevActiveRect_)
+        ? GetDpiAtLocal(POINT{ prevActiveRect_.left, prevActiveRect_.top })
+        : GetDpiAtLocal(cursorLocal_);
+    const UINT newDpi = IsRectNonEmpty(curActive)
+        ? GetDpiAtLocal(POINT{ curActive.left, curActive.top })
+        : GetDpiAtLocal(cursorLocal_);
+    const int borderPad = ScalePx(10, std::max(oldDpi, newDpi));
 
-    RECT curBadge = ComputeBadgeRect(curActive);
-    if (!EqualRect(&prevBadgeRect_, &curBadge) || !EqualRect(&prevActiveRect_, &curActive)) {
+    if (!EqualRect(&prevActiveRect_, &curActive)) {
+        InvalidateActiveRectDiff(prevActiveRect_, curActive, borderPad);
+    } else if (curShowHandles != prevShowHandles_ && IsRectNonEmpty(curActive)) {
+        InvalidateBorderStrips(curActive, borderPad);
+    }
+
+    const RECT curBadge = ComputeBadgeRect(curActive);
+    const std::wstring curBadgeText = IsRectNonEmpty(curActive) ? FormatBadgeText(curActive) : std::wstring();
+    if (!EqualRect(&prevBadgeRect_, &curBadge) || curBadgeText != prevBadgeText_) {
         InvalidateRectClamped(prevBadgeRect_, 4);
         InvalidateRectClamped(curBadge, 4);
     }
 
-    RECT curMag = ComputeMagnifierRect(cursorLocal_);
+    const RECT curMag = ComputeMagnifierRect(cursorLocal_);
     if (!EqualRect(&prevMagRect_, &curMag) || IsRectNonEmpty(curMag)) {
-        InvalidateRectClamped(prevMagRect_, 2);
-        InvalidateRectClamped(curMag, 2);
+        InvalidateRectClamped(prevMagRect_, 4);
+        InvalidateRectClamped(curMag, 4);
     }
 
-    bool showBar = (state_ == State::Selected || state_ == State::Drawing);
-    RECT curMain = showBar ? mainBarRect_ : RECT{};
-    RECT curSub  = (showBar && brushMode_) ? subBarRect_ : RECT{};
+    const bool showBar = (state_ == State::Selected || state_ == State::Drawing);
+    const RECT curMain = showBar ? mainBarRect_ : RECT{};
+    const RECT curSub  = (showBar && brushMode_) ? subBarRect_ : RECT{};
     if (forceToolbar || !EqualRect(&prevMainBarRect_, &curMain)) {
-        InvalidateRectClamped(prevMainBarRect_, 3);
-        InvalidateRectClamped(curMain, 3);
+        InvalidateRectClamped(prevMainBarRect_, 4);
+        InvalidateRectClamped(curMain, 4);
     }
     if (forceToolbar || !EqualRect(&prevSubBarRect_, &curSub)) {
-        InvalidateRectClamped(prevSubBarRect_, 3);
-        InvalidateRectClamped(curSub, 3);
+        InvalidateRectClamped(prevSubBarRect_, 4);
+        InvalidateRectClamped(curSub, 4);
     }
 
-    RECT curBrush = ComputeBrushCursorRect(cursorLocal_);
+    const RECT curBrush = ComputeBrushCursorRect(cursorLocal_);
     if (!EqualRect(&prevBrushCursorRect_, &curBrush)) {
-        InvalidateRectClamped(prevBrushCursorRect_, 2);
-        InvalidateRectClamped(curBrush, 2);
+        InvalidateRectClamped(prevBrushCursorRect_, 3);
+        InvalidateRectClamped(curBrush, 3);
     }
-}
 
-void CaptureOverlay::SnapshotPaintedRegions() {
-    prevActiveRect_ = CurrentActiveRect();
-    prevBadgeRect_ = ComputeBadgeRect(prevActiveRect_);
-    prevMagRect_ = ComputeMagnifierRect(cursorLocal_);
-    bool showBar = (state_ == State::Selected || state_ == State::Drawing);
-    prevMainBarRect_ = showBar ? mainBarRect_ : RECT{};
-    prevSubBarRect_ = (showBar && brushMode_) ? subBarRect_ : RECT{};
-    prevBrushCursorRect_ = ComputeBrushCursorRect(cursorLocal_);
+    // Lock prev* snapshot atomically to the exact regions already unioned into Windows' hrgnUpdate
+    // so a partial WM_PAINT can never wipe or desync un-invalidated regions on screen.
+    prevActiveRect_      = curActive;
+    prevShowHandles_     = curShowHandles;
+    prevBadgeRect_       = curBadge;
+    prevBadgeText_       = curBadgeText;
+    prevMagRect_         = curMag;
+    prevMainBarRect_     = curMain;
+    prevSubBarRect_      = curSub;
+    prevBrushCursorRect_ = curBrush;
 }
 
 void CaptureOverlay::InvalidateStrokeCache() {
@@ -951,8 +1019,6 @@ void CaptureOverlay::HandleToolAction(ToolAction action) {
         case ToolAction::BrushToggle:
             brushMode_ = !brushMode_;
             UpdateToolbarLayout();
-            // Repaint selection border (handles show/hide) + toolbar + cursor preview
-            InvalidateRectClamped(selRect_, ScalePx(10, GetDpiAtLocal(POINT{ selRect_.left, selRect_.top })));
             InvalidateDirtyOverlay(true);
             break;
         case ToolAction::Undo:
@@ -960,7 +1026,7 @@ void CaptureOverlay::HandleToolAction(ToolAction action) {
                 strokes_.pop_back();
                 InvalidateStrokeCache();
                 InvalidateRectClamped(selRect_, 4);
-                InvalidateRectClamped(mainBarRect_, 2);
+                InvalidateDirtyOverlay(true);
             }
             break;
         case ToolAction::Cancel:
@@ -992,6 +1058,7 @@ void CaptureOverlay::OnLButtonDown(POINT pt) {
         movedEnoughForDrag_ = false;
         state_ = State::DraggingNew;
         SetCapture(hwnd_);
+        InvalidateDirtyOverlay(false);
         return;
     }
 
@@ -1065,8 +1132,8 @@ void CaptureOverlay::OnMouseMove(POINT pt) {
                 selRect_ = (mode_ == OverlayMode::RecordSelect)
                     ? NormalizeClampedToRect(dragStart_, pt, recordDragMonitorBounds_)
                     : NormalizeClamped(dragStart_, pt);
-                InvalidateDirtyOverlay(false);
             }
+            InvalidateDirtyOverlay(false);
             break;
         }
 
@@ -1163,30 +1230,18 @@ void CaptureOverlay::OnMouseMove(POINT pt) {
                     InvalidateRectClamped(segRect);
                 }
             }
-            // Only update tiny brush cursor preview ring
-            RECT curBrush = ComputeBrushCursorRect(cursorLocal_);
-            if (!EqualRect(&prevBrushCursorRect_, &curBrush)) {
-                InvalidateRectClamped(prevBrushCursorRect_, 2);
-                InvalidateRectClamped(curBrush, 2);
-            }
+            InvalidateDirtyOverlay(false);
             break;
         }
 
         case State::Selected: {
             ToolAction act = ToolAction::None;
             HitTest(pt, &act);
-            if (act != hoverAction_) {
+            bool hoverChanged = (act != hoverAction_);
+            if (hoverChanged) {
                 hoverAction_ = act;
-                InvalidateRectClamped(mainBarRect_, 2);
-                InvalidateRectClamped(subBarRect_, 2);
             }
-            if (brushMode_) {
-                RECT curBrush = ComputeBrushCursorRect(cursorLocal_);
-                if (!EqualRect(&prevBrushCursorRect_, &curBrush)) {
-                    InvalidateRectClamped(prevBrushCursorRect_, 2);
-                    InvalidateRectClamped(curBrush, 2);
-                }
-            }
+            InvalidateDirtyOverlay(hoverChanged);
             break;
         }
     }
@@ -1257,7 +1312,7 @@ void CaptureOverlay::OnLButtonUp(POINT pt) {
             releasingCapture_ = false;
         }
         // Enable Undo button highlight on main bar
-        InvalidateRectClamped(mainBarRect_, 2);
+        InvalidateDirtyOverlay(true);
         return;
     }
 }
@@ -1412,11 +1467,21 @@ void CaptureOverlay::OnKeyDown(WPARAM vk) {
         return;
     }
     if (vk == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000) && mode_ == OverlayMode::Screenshot) {
-        if (!strokes_.empty()) {
+        if (state_ == State::Drawing) {
+            currentStroke_.points.clear();
+            state_ = State::Selected;
+            if (GetCapture() == hwnd_) {
+                releasingCapture_ = true;
+                ReleaseCapture();
+                releasingCapture_ = false;
+            }
+            InvalidateRectClamped(selRect_, 4);
+            InvalidateDirtyOverlay(true);
+        } else if (!strokes_.empty()) {
             strokes_.pop_back();
             InvalidateStrokeCache();
             InvalidateRectClamped(selRect_, 4);
-            InvalidateRectClamped(mainBarRect_, 2);
+            InvalidateDirtyOverlay(true);
         }
         return;
     }
@@ -1434,7 +1499,8 @@ void CaptureOverlay::OnKeyDown(WPARAM vk) {
         flashText_ = std::wstring(L"已复制 ") + hex;
         flashUntilTick_ = GetTickCount() + 1200;
         SetTimer(hwnd_, kTimerFlashExpire, 1250, nullptr);
-        InvalidateRectClamped(ComputeMagnifierRect(cursorLocal_), 2);
+        InvalidateRectClamped(ComputeMagnifierRect(cursorLocal_), 4);
+        InvalidateDirtyOverlay(false);
         return;
     }
 }
@@ -1575,20 +1641,17 @@ void CaptureOverlay::PaintSelectionChrome(Gdiplus::Graphics& g, const RECT& r, b
 void CaptureOverlay::PaintDimensionBadge(Gdiplus::Graphics& g, const RECT& r, const RECT& badgeRect, UINT dpi) {
     int w = r.right - r.left;
     int h = r.bottom - r.top;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0 || !IsRectNonEmpty(badgeRect)) return;
 
     std::wstring text = FormatBadgeText(r);
-
     const auto& fonts = GetFontsForDpi(dpi);
-    Gdiplus::RectF textBox{};
-    g.MeasureString(text.c_str(), -1, fonts.badgeFont.get(), Gdiplus::PointF(0, 0), &textBox);
 
     float padX = ScaleF(8.0f, dpi);
     float padY = ScaleF(4.0f, dpi);
-    float bw = textBox.Width + padX * 2.0f;
-    float bh = textBox.Height + padY * 2.0f;
     float bx = static_cast<float>(badgeRect.left);
     float by = static_cast<float>(badgeRect.top);
+    float bw = std::max(1.0f, static_cast<float>(badgeRect.right - badgeRect.left - 1));
+    float bh = std::max(1.0f, static_cast<float>(badgeRect.bottom - badgeRect.top - 1));
 
     Gdiplus::SolidBrush bg(Gdiplus::Color(218, 22, 24, 28));
     Gdiplus::Pen border(Gdiplus::Color(70, 255, 255, 255), 1.0f);
@@ -1600,7 +1663,7 @@ void CaptureOverlay::PaintDimensionBadge(Gdiplus::Graphics& g, const RECT& r, co
     g.DrawString(text.c_str(), -1, fonts.badgeFont.get(), Gdiplus::PointF(bx + padX, by + padY), &fg);
 }
 
-void CaptureOverlay::PaintMagnifier(Gdiplus::Graphics& g, POINT pt, const RECT& magRect, UINT dpi) {
+void CaptureOverlay::PaintMagnifier(Gdiplus::Graphics& g, POINT pt, const RECT& magRect, const RECT& dirtyClip, UINT dpi) {
     constexpr int sampleW = 21;
     constexpr int sampleH = 15;
     const int zoom   = std::max(6, ScalePx(8, dpi));
@@ -1623,12 +1686,15 @@ void CaptureOverlay::PaintMagnifier(Gdiplus::Graphics& g, POINT pt, const RECT& 
     if (validR > validL && validB > validT) {
         HDC gdc = g.GetHDC();
         if (gdc) {
+            int savedDc = SaveDC(gdc);
+            IntersectClipRect(gdc, dirtyClip.left, dirtyClip.top, dirtyClip.right, dirtyClip.bottom);
             int oldStretch = SetStretchBltMode(gdc, COLORONCOLOR);
             int dstX = mx + (validL - srcX) * zoom;
             int dstY = my + (validT - srcY) * zoom;
             StretchBlt(gdc, dstX, dstY, (validR - validL) * zoom, (validB - validT) * zoom,
                        origDC_, validL, validT, validR - validL, validB - validT, SRCCOPY);
             SetStretchBltMode(gdc, oldStretch);
+            RestoreDC(gdc, savedDc);
             g.ReleaseHDC(gdc);
         }
     }
@@ -1902,7 +1968,69 @@ void CaptureOverlay::PaintBrushCursorPreview(Gdiplus::Graphics& g, POINT pt, UIN
     g.DrawEllipse(&inner, pt.x - r, pt.y - r, r * 2.0f, r * 2.0f);
 }
 
+void CaptureOverlay::RenderDirtyRegion(const RECT& dirty) {
+    const int dirtyW = dirty.right - dirty.left;
+    const int dirtyH = dirty.bottom - dirty.top;
+    if (dirtyW <= 0 || dirtyH <= 0) return;
+
+    const RECT activeRect = CurrentActiveRect();
+
+    // 1. Live dirty-rect dimmed backdrop + bright cutout in one single pass (P1 + P3 + S3)
+    FillBackbufferDirty(dirty, activeRect);
+
+    // 2. Vector overlays clipped strictly to dirty rect
+    Gdiplus::Graphics g(backDC_);
+    g.SetClip(Gdiplus::Rect(dirty.left, dirty.top, dirtyW, dirtyH));
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+    const UINT cursorDpi = GetDpiAtLocal(cursorLocal_);
+    if (IsRectNonEmpty(activeRect)) {
+        PaintStrokes(g, activeRect, dirty);
+
+        const UINT selDpi = GetDpiAtLocal(POINT{ activeRect.left, activeRect.top });
+        const int chromePad = ScalePx(10, selDpi);
+        RECT chromeBounds{
+            activeRect.left - chromePad, activeRect.top - chromePad,
+            activeRect.right + chromePad, activeRect.bottom + chromePad
+        };
+        if (RectsIntersect(dirty, chromeBounds)) {
+            bool showHandles = (state_ == State::Selected || state_ == State::Moving || state_ == State::Resizing);
+            PaintSelectionChrome(g, activeRect, showHandles, selDpi);
+        }
+
+        RECT badgeRect = ComputeBadgeRect(activeRect);
+        if (IsRectNonEmpty(badgeRect) && RectsIntersect(dirty, badgeRect)) {
+            PaintDimensionBadge(g, activeRect, badgeRect, selDpi);
+        }
+    }
+
+    if (state_ == State::Selected || state_ == State::Drawing) {
+        bool barVisible = RectsIntersect(dirty, mainBarRect_) ||
+                          (brushMode_ && RectsIntersect(dirty, subBarRect_));
+        if (barVisible) {
+            UINT barDpi = GetDpiAtLocal(POINT{ (mainBarRect_.left + mainBarRect_.right) / 2, mainBarRect_.top });
+            PaintToolbar(g, barDpi);
+        }
+        RECT brushCurRect = ComputeBrushCursorRect(cursorLocal_);
+        if (IsRectNonEmpty(brushCurRect) && RectsIntersect(dirty, brushCurRect)) {
+            PaintBrushCursorPreview(g, cursorLocal_, cursorDpi);
+        }
+    }
+
+    RECT magRect = ComputeMagnifierRect(cursorLocal_);
+    if (IsRectNonEmpty(magRect) && RectsIntersect(dirty, magRect)) {
+        PaintMagnifier(g, cursorLocal_, magRect, dirty, cursorDpi);
+    }
+}
+
 void CaptureOverlay::OnPaint() {
+    if (!hwnd_) return;
+
+    // Guarantee any uncommitted state diff is unioned into Windows' hrgnUpdate BEFORE BeginPaint
+    // snapshots ps.rcPaint and paintDC's clip region, preventing partial-paint state desync!
+    InvalidateDirtyOverlay(false);
+
     PAINTSTRUCT ps{};
     HDC paintDC = BeginPaint(hwnd_, &ps);
     if (!paintDC || !backDC_ || !backPixels_ || !screen_.Valid()) {
@@ -1922,65 +2050,18 @@ void CaptureOverlay::OnPaint() {
         return;
     }
 
-    const int dirtyW = dirty.right - dirty.left;
-    const int dirtyH = dirty.bottom - dirty.top;
-    const RECT activeRect = CurrentActiveRect();
-
-    // 1. Live dirty-rect dimmed backdrop + bright cutout in one single pass (P1 + P3 + S3)
-    FillBackbufferDirty(dirty, activeRect);
-
-    // 2. Vector overlays clipped strictly to dirty rect
-    {
-        Gdiplus::Graphics g(backDC_);
-        g.SetClip(Gdiplus::Rect(dirty.left, dirty.top, dirtyW, dirtyH));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-        const UINT cursorDpi = GetDpiAtLocal(cursorLocal_);
-        if (IsRectNonEmpty(activeRect)) {
-            PaintStrokes(g, activeRect, dirty);
-
-            const UINT selDpi = GetDpiAtLocal(POINT{ activeRect.left, activeRect.top });
-            const int chromePad = ScalePx(8, selDpi);
-            RECT chromeBounds{
-                activeRect.left - chromePad, activeRect.top - chromePad,
-                activeRect.right + chromePad, activeRect.bottom + chromePad
-            };
-            if (RectsIntersect(dirty, chromeBounds)) {
-                bool showHandles = (state_ == State::Selected || state_ == State::Moving || state_ == State::Resizing);
-                PaintSelectionChrome(g, activeRect, showHandles, selDpi);
-            }
-
-            RECT badgeRect = ComputeBadgeRect(activeRect);
-            if (IsRectNonEmpty(badgeRect) && RectsIntersect(dirty, badgeRect)) {
-                PaintDimensionBadge(g, activeRect, badgeRect, selDpi);
-            }
-        }
-
-        if (state_ == State::Selected || state_ == State::Drawing) {
-            bool barVisible = RectsIntersect(dirty, mainBarRect_) ||
-                              (brushMode_ && RectsIntersect(dirty, subBarRect_));
-            if (barVisible) {
-                UINT barDpi = GetDpiAtLocal(POINT{ (mainBarRect_.left + mainBarRect_.right) / 2, mainBarRect_.top });
-                PaintToolbar(g, barDpi);
-            }
-            RECT brushCurRect = ComputeBrushCursorRect(cursorLocal_);
-            if (IsRectNonEmpty(brushCurRect) && RectsIntersect(dirty, brushCurRect)) {
-                PaintBrushCursorPreview(g, cursorLocal_, cursorDpi);
-            }
-        }
-
-        RECT magRect = ComputeMagnifierRect(cursorLocal_);
-        if (IsRectNonEmpty(magRect) && RectsIntersect(dirty, magRect)) {
-            PaintMagnifier(g, cursorLocal_, magRect, cursorDpi);
-        }
+    if (dirty.left <= 0 && dirty.top <= 0 &&
+        dirty.right >= screen_.width && dirty.bottom >= screen_.height) {
+        initialFullPaintDone_ = true;
     }
 
+    RenderDirtyRegion(dirty);
+
     // 3. Blit ONLY the dirty rectangle to screen
+    const int dirtyW = dirty.right - dirty.left;
+    const int dirtyH = dirty.bottom - dirty.top;
     BitBlt(paintDC, dirty.left, dirty.top, dirtyW, dirtyH, backDC_, dirty.left, dirty.top, SRCCOPY);
     EndPaint(hwnd_, &ps);
-
-    SnapshotPaintedRegions();
 }
 
 } // namespace dc
